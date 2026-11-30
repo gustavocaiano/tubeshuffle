@@ -48,6 +48,25 @@ struct NativeActionStyle: ButtonStyle {
     }
 }
 
+enum NativePlaylistLayoutMode: String, CaseIterable {
+    case cards
+    case list
+
+    var title: String {
+        switch self {
+        case .cards: return "Cards"
+        case .list: return "List"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .cards: return "square.grid.2x2"
+        case .list: return "list.bullet"
+        }
+    }
+}
+
 struct NativeIconButton: View {
     let symbol: String
     let label: String
@@ -55,6 +74,132 @@ struct NativeIconButton: View {
     var body: some View {
         Button(action: action) { Image(systemName: symbol).font(.system(size: 15, weight: .medium)).frame(width: 36, height: 36).contentShape(Rectangle()) }
             .buttonStyle(.plain).help(label).accessibilityLabel(label)
+    }
+}
+
+/// Compact icon-only button at rest that smoothly expands its label on hover.
+/// Always keeps tooltip and accessibility labels so controls stay clean without losing clarity.
+struct NativeHoverActionButton: View {
+    let symbol: String
+    let label: String
+    var helpText: String? = nil
+    var badge: String? = nil
+    var prominent = false
+    var active = false
+    var destructive = false
+    var spinning = false
+    var compact = false
+    var action: () -> Void
+    @State private var hovered = false
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var height: CGFloat { compact ? 30 : 34 }
+    private var showsText: Bool { hovered || badge != nil }
+
+    private var foreground: Color {
+        if prominent { return .black }
+        if destructive { return hovered ? Color(red: 1, green: 0.48, blue: 0.46) : Color.white.opacity(0.76) }
+        if active { return .white }
+        return Color.white.opacity(hovered ? 0.96 : 0.80)
+    }
+
+    private var fill: Color {
+        if prominent { return .white }
+        if destructive && hovered { return Color.red.opacity(0.18) }
+        if active { return Color.white.opacity(hovered ? 0.22 : 0.15) }
+        return Color.white.opacity(hovered ? 0.13 : 0.065)
+    }
+
+    private var stroke: Color {
+        if prominent { return .clear }
+        if destructive && hovered { return Color.red.opacity(0.32) }
+        if active { return Color.white.opacity(0.24) }
+        return Color.white.opacity(hovered ? 0.18 : 0.10)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: showsText ? 6 : 0) {
+                if spinning {
+                    ProgressView().controlSize(.small).frame(width: 14, height: 14)
+                } else {
+                    Image(systemName: symbol)
+                        .font(.system(size: compact ? 12 : 13, weight: .semibold))
+                        .frame(width: 15)
+                }
+                if hovered {
+                    Text(badge.map { "\(label) · \($0)" } ?? label)
+                        .font(.system(size: compact ? 11 : 12, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .transition(.opacity.combined(with: .move(edge: .leading)))
+                } else if let badge {
+                    Text(badge)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, showsText ? (compact ? 10 : 12) : 0)
+            .frame(minWidth: height, minHeight: height, maxHeight: height)
+            .foregroundStyle(foreground)
+            .background(fill, in: Capsule())
+            .overlay(Capsule().strokeBorder(stroke, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .opacity(enabled ? 1 : 0.36)
+        .onHover { inside in
+            guard enabled else { hovered = false; return }
+            if reduceMotion { hovered = inside }
+            else { withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) { hovered = inside } }
+        }
+        .onChange(of: enabled) { _, isEnabled in if !isEnabled { hovered = false } }
+        .help(helpText ?? label)
+        .accessibilityLabel(badge.map { "\(label), \($0)" } ?? label)
+    }
+}
+
+/// Compact pill for segmented icon/label toggles (e.g. Cards/List, Video/Focus).
+struct NativeSegmentedOptionButton: View {
+    let symbol: String
+    let label: String
+    let selected: Bool
+    var iconOnly = false
+    var compact = false
+    var action: () -> Void
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var showsLabel: Bool { !iconOnly || hovered }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: showsLabel ? 5 : 0) {
+                Image(systemName: symbol)
+                    .font(.system(size: compact ? 11 : 12, weight: .medium))
+                if showsLabel {
+                    Text(label)
+                        .font(.system(size: compact ? 11 : 12, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, showsLabel ? (compact ? 9 : 11) : 9)
+            .frame(height: compact ? 26 : 30)
+            .foregroundStyle(selected ? Color.black : (hovered ? Color.white : NativeUIStyle.secondary))
+            .background(selected ? Color.white : Color.white.opacity(hovered ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if reduceMotion { hovered = inside }
+            else { withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) { hovered = inside } }
+        }
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -124,14 +269,14 @@ struct NativePlayerLayout {
     let narrow: Bool
     let focus: Bool
     let showArtwork: Bool
-    var stackedViewControls: Bool { playerWidth - cardInset * 2 < 390 }
+    var stackedViewControls: Bool { playerWidth - cardInset * 2 < 260 }
     var stackedVolume: Bool { playerWidth - cardInset * 2 < 360 }
     var cardInset: CGFloat { compactChrome ? 12 : 16 }
     var pageTopInset: CGFloat { if narrow { return 8 }; return compactChrome ? 12 : 24 }
     var sectionSpacing: CGFloat { compactChrome ? 12 : 20 }
     var navigationHeight: CGFloat { if narrow { return 40 }; return compactChrome ? 44 : 54 }
     var headingHeight: CGFloat { if narrow { return 80 }; return compactChrome ? 44 : 60 }
-    var viewControlsHeight: CGFloat { if stackedViewControls { return 74 }; return compactChrome ? 36 : 64 }
+    var viewControlsHeight: CGFloat { if stackedViewControls { return 70 }; return compactChrome ? 34 : 38 }
     var transportHeight: CGFloat { (compactChrome ? 68 : 80) + (stackedVolume ? 26 : 0) }
     var mediaHeight: CGFloat { if !focus { return videoHeight }; return showArtwork ? 128 : 0 }
     var deckOverhead: CGFloat {

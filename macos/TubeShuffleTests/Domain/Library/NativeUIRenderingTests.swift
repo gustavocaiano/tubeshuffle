@@ -138,7 +138,10 @@ final class NativeUIRenderingTests: XCTestCase {
             ("choose-library", importer(empty, input: "https://youtube.com/watch?v=ScMzIvxBSi4")),
             ("local-account-and-error", importer(local, input: "https://www.youtube.com/playlist?list=PLSyntheticImport0001")),
             ("account-setup", AnyView(NativeAccountView(account: account, localPlaylist: nil, demo: false, width: 448))),
-            ("account-sign-in", AnyView(NativeAccountView(account: configured, localPlaylist: nil, demo: false, width: 448)))
+            ("account-sign-in", AnyView(NativeAccountView(account: configured, localPlaylist: nil, demo: false, width: 448))),
+            ("preferences", AnyView(NativePreferencesView(playlistLayout: .constant("cards"), mode: .constant(0),
+                                                          excludeWatched: .constant(false), showArtwork: .constant(true),
+                                                          focus: .constant(false), zoom: .constant(1), width: 448, openShortcuts: {})))
         ]
         var measurements: [[String: Any]] = []
         for (name, root) in cases {

@@ -2,11 +2,24 @@ import AppKit
 import CryptoKit
 import SwiftUI
 
+enum NativePlaylistFetchResult {
+    case success(YouTubePlaylistDTO)
+    case failure(message: String, stopsBatch: Bool)
+}
+
 @MainActor
 protocol NativePlaylistSource: AnyObject {
     var canFetchPlaylists: Bool { get }
     var message: String? { get }
     func fetchPlaylist(_ id: String) async -> YouTubePlaylistDTO?
+    func fetchPlaylistResult(_ id: String) async -> NativePlaylistFetchResult
+}
+
+extension NativePlaylistSource {
+    func fetchPlaylistResult(_ id: String) async -> NativePlaylistFetchResult {
+        if let dto = await fetchPlaylist(id) { return .success(dto) }
+        return .failure(message: message ?? "The playlist could not be refreshed.", stopsBatch: false)
+    }
 }
 
 struct NativePersonalImportServices {
@@ -104,6 +117,7 @@ final class NativeImportPlaylistSource: NativePlaylistSource {
     var canFetchPlaylists: Bool { !account.busy }
     var message: String? { account.message }
     func fetchPlaylist(_ id: String) async -> YouTubePlaylistDTO? { await account.fetchPlaylistForImport(id) }
+    func fetchPlaylistResult(_ id: String) async -> NativePlaylistFetchResult { await account.fetchPlaylistResultForImport(id) }
 }
 
 @MainActor
@@ -318,6 +332,52 @@ final class NativeAccountModel: ObservableObject, NativePlaylistSource {
             guard generation == epoch, !Task.isCancelled else { return nil }
             message = "Personal import could not connect. Check this Mac's setup or sign in under Library → Account; your library was not changed."
             return nil
+        }
+    }
+
+    func fetchPlaylistResultForImport(_ id: String) async -> NativePlaylistFetchResult {
+        if canFetchPlaylists {
+            if let dto = await fetchPlaylist(id) { return .success(dto) }
+            let reason = message ?? "The playlist API is unavailable."
+            return .failure(message: reason, stopsBatch: !hasUsableSession)
+        }
+        guard !busy else {
+            return .failure(message: "Wait for the current account operation to finish.", stopsBatch: true)
+        }
+        let epoch = generation
+        busy = true; message = nil
+        defer { if generation == epoch { busy = false } }
+        do {
+            let fetch = try await personalImport.playlistFetcher()
+            guard generation == epoch, !Task.isCancelled else {
+                return .failure(message: "Update cancelled.", stopsBatch: true)
+            }
+            guard let fetch else {
+                let reason = "This Mac is not set up for personal imports yet. Sign in under Library → Account or finish personal setup."
+                message = reason
+                return .failure(message: reason, stopsBatch: true)
+            }
+            let result = try await fetch(id)
+            guard generation == epoch, !Task.isCancelled else {
+                return .failure(message: "Update cancelled.", stopsBatch: true)
+            }
+            return .success(result)
+        } catch is CancellationError {
+            return .failure(message: "Update cancelled.", stopsBatch: true)
+        } catch APIClientError.http(let status, _, _) where status == 400 || status == 404 || status == 422 {
+            guard generation == epoch, !Task.isCancelled else {
+                return .failure(message: "Update cancelled.", stopsBatch: true)
+            }
+            let reason = status == 404 ? "Playlist not found or private on YouTube." : "Playlist could not be fetched from YouTube."
+            message = reason
+            return .failure(message: reason, stopsBatch: false)
+        } catch {
+            guard generation == epoch, !Task.isCancelled else {
+                return .failure(message: "Update cancelled.", stopsBatch: true)
+            }
+            let reason = "Could not connect to TubeShuffle. Check this Mac's setup or sign in under Library → Account."
+            message = reason
+            return .failure(message: reason, stopsBatch: true)
         }
     }
 

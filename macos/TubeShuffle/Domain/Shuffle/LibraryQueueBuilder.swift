@@ -1,17 +1,35 @@
+import Foundation
+
 // Pure queue construction: indices always refer to the filtered occurrence array,
 // not to YouTube IDs or positions in the original snapshot.
 enum LibraryQueueBuilder {
     /// `inOrder` does not shuffle: the queue keeps the playlist's own order.
     enum Mode { case normal, smart, inOrder }
 
-    /// Each value returned by `draw` must be finite and in [0, 1).
-    static func build(snapshot: LibrarySnapshot, playlistId: PlaylistID?, mode: Mode,
-                      excludeWatched: Bool, draw: () -> Double) -> [LibraryOccurrence] {
+    /// Returns the occurrences of `playlistId` that pass the active filters,
+    /// preserving snapshot order. When `maxAgeYears` is set, only videos with a
+    /// valid `publishedAt` within the last `maxAgeYears` years are kept.
+    static func filteredOccurrences(snapshot: LibrarySnapshot, playlistId: PlaylistID?,
+                                    excludeWatched: Bool, maxAgeYears: Int? = nil,
+                                    referenceDate: Date = Date()) -> [LibraryOccurrence] {
         guard let playlistId = playlistId,
               snapshot.playlists.contains(where: { $0.id == playlistId }) else { return [] }
-        let candidates = excludeWatched
+        let base = excludeWatched
             ? snapshot.unwatchedOccurrences(for: playlistId)
             : snapshot.occurrences.filter { $0.playlistId == playlistId }
+        guard let maxAgeYears, maxAgeYears > 0 else { return base }
+        return base.filter {
+            PublicationDate.isWithinLastYears(maxAgeYears, publishedAt: $0.publishedAt, referenceDate: referenceDate)
+        }
+    }
+
+    /// Each value returned by `draw` must be finite and in [0, 1).
+    static func build(snapshot: LibrarySnapshot, playlistId: PlaylistID?, mode: Mode,
+                      excludeWatched: Bool, maxAgeYears: Int? = nil,
+                      referenceDate: Date = Date(), draw: () -> Double) -> [LibraryOccurrence] {
+        let candidates = filteredOccurrences(snapshot: snapshot, playlistId: playlistId,
+                                             excludeWatched: excludeWatched, maxAgeYears: maxAgeYears,
+                                             referenceDate: referenceDate)
         let indices: [Int]
         switch mode {
         case .normal:

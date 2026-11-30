@@ -502,7 +502,204 @@ final class PlaylistRefreshTests: XCTestCase {
         XCTAssertNotNil(view.hitTest(inside))
     }
 
+    // MARK: Playlist removal, Update All job, age filter & List layout
+
+    func testRemovePlaylistDeletesOnlyTargetOccurrencesHistoryAndSavedQueue() throws {
+        let directory = try temporaryLibraryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var store: NativeLocalLibraryStore? = try NativeLocalLibraryStore.createNew(at: directory)
+        try store!.importIntoEmpty(seed())
+        let otherID = PlaylistID("other-playlist")
+        let other = localPlaylist(id: otherID, youtubeID: "PLSyntheticKeep00001")
+        let otherTrack = occurrence("other-track", video: "CCCCCCCCCCC", position: 0, playlist: otherID)
+        try store!.addNewPlaylist(other, occurrences: [otherTrack])
+        let otherHistory = LibraryHistoryEvent(id: HistoryID("h-other"), playlistId: otherID, videoId: otherTrack.id,
+                                               watchedAt: "2026-01-03T00:00:00.000Z", watchedSeconds: 0, completed: true)
+        try store!.recordCompletion(otherHistory)
+        let library = try NativeLibraryModel(store: store!, at: directory)
+        store = nil
+        defer { library.closeLibrary() }
+
+        library.saveQueue(items: [item(0, "a"), item(1, "b")], index: 0, playlist: playlistID, epoch: library.generation)
+        XCTAssertEqual(library.savedQueue?.playlistID, playlistID.rawValue)
+
+        XCTAssertTrue(library.removePlaylist(playlistID))
+        XCTAssertEqual(library.snapshot.playlists.map(\.id), [otherID])
+        XCTAssertEqual(library.snapshot.occurrences.map(\.id), [otherTrack.id])
+        XCTAssertEqual(library.snapshot.history.map(\.id), [otherHistory.id])
+        XCTAssertNil(library.savedQueue, "Removing the playlist clears its saved queue")
+        XCTAssertFalse(library.removePlaylist(playlistID), "Removing an absent playlist returns false")
+
+        let expected = library.snapshot
+        library.closeLibrary()
+        let reopened = try NativeLocalLibraryStore.openExisting(at: directory)
+        XCTAssertEqual(try reopened.snapshot(), expected)
+        XCTAssertNil(try reopened.savedQueue())
+    }
+
+    func testRefreshAllJobUpdatesPlaylistsReportsDiffsAndContinuesPastSingleFailures() async throws {
+        let directory = try temporaryLibraryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var store: NativeLocalLibraryStore? = try NativeLocalLibraryStore.createNew(at: directory)
+        try store!.importIntoEmpty(seed())
+        let betaID = PlaylistID("beta-playlist")
+        let gammaID = PlaylistID("gamma-playlist")
+        try store!.addNewPlaylist(
+            LibraryPlaylist(id: betaID, youtubeId: "PLSyntheticBeta00001", title: "Beta playlist", description: nil,
+                            thumbnail: nil, channelTitle: "Synthetic", videoCount: 1,
+                            createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z"),
+            occurrences: [occurrence("beta-0", video: "CCCCCCCCCCC", position: 0, playlist: betaID)]
+        )
+        try store!.addNewPlaylist(
+            LibraryPlaylist(id: gammaID, youtubeId: "PLSyntheticGamma0001", title: "Gamma playlist", description: nil,
+                            thumbnail: nil, channelTitle: "Synthetic", videoCount: 1,
+                            createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z"),
+            occurrences: [occurrence("gamma-0", video: "EEEEEEEEEEE", position: 0, playlist: gammaID)]
+        )
+        let library = try NativeLibraryModel(store: store!, at: directory)
+        store = nil
+        defer { library.closeLibrary() }
+
+        let alphaDTO = try dto(["AAAAAAAAAAA", "DDDDDDDDDDD"], youtubeID: youtubePlaylist)
+        let gammaDTO = try dto(["EEEEEEEEEEE"], youtubeID: "PLSyntheticGamma0001")
+        let source = BatchRefreshSource(results: [
+            youtubePlaylist: .success(alphaDTO),
+            "PLSyntheticBeta00001": .failure(message: "Playlist not found or private on YouTube.", stopsBatch: false),
+            "PLSyntheticGamma0001": .success(gammaDTO)
+        ])
+        var refreshedIDs: [PlaylistID] = []
+        await library.runRefreshAllJob(account: source) { refreshedIDs.append($0.playlist.id) }
+
+        let job = try XCTUnwrap(library.refreshJob)
+        XCTAssertFalse(job.isRunning)
+        XCTAssertFalse(job.cancelled)
+        XCTAssertEqual(job.totalCount, 3)
+        XCTAssertEqual(job.completedCount, 3)
+        XCTAssertEqual(job.totalAdded, 1)
+        XCTAssertEqual(job.totalRemoved, 1)
+        XCTAssertEqual(job.failedCount, 1)
+        XCTAssertEqual(refreshedIDs, [gammaID, playlistID])
+        let byID = Dictionary(uniqueKeysWithValues: job.entries.map { ($0.id, $0.status) })
+        XCTAssertEqual(byID[playlistID], .updated(added: 1, removed: 1))
+        XCTAssertEqual(byID[betaID], .failed("Playlist not found or private on YouTube."))
+        XCTAssertEqual(byID[gammaID], .upToDate)
+    }
+
+    func testRefreshAllJobStopsEarlyOnBatchFailureAndSkipsPartialRemovals() async throws {
+        let directory = try temporaryLibraryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var store: NativeLocalLibraryStore? = try NativeLocalLibraryStore.createNew(at: directory)
+        try store!.importIntoEmpty(seed())
+        let secondID = PlaylistID("second-playlist")
+        let thirdID = PlaylistID("third-playlist")
+        try store!.addNewPlaylist(
+            LibraryPlaylist(id: secondID, youtubeId: "PLSyntheticSecond001", title: "Zeta playlist", description: nil,
+                            thumbnail: nil, channelTitle: "Synthetic", videoCount: 1,
+                            createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z"),
+            occurrences: [occurrence("second-0", video: "CCCCCCCCCCC", position: 0, playlist: secondID)]
+        )
+        try store!.addNewPlaylist(
+            LibraryPlaylist(id: thirdID, youtubeId: "PLSyntheticThird0001", title: "ZZZ playlist", description: nil,
+                            thumbnail: nil, channelTitle: "Synthetic", videoCount: 1,
+                            createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z"),
+            occurrences: [occurrence("third-0", video: "EEEEEEEEEEE", position: 0, playlist: thirdID)]
+        )
+        let library = try NativeLibraryModel(store: store!, at: directory)
+        store = nil
+        defer { library.closeLibrary() }
+        let before = library.snapshot
+
+        let partial = try dto(["AAAAAAAAAAA"], youtubeID: youtubePlaylist, reportedCount: 2)
+        let partialSource = BatchRefreshSource(results: [
+            youtubePlaylist: .success(partial),
+            "PLSyntheticSecond001": .failure(message: "Connection lost", stopsBatch: true),
+            "PLSyntheticThird0001": .success(try dto(["EEEEEEEEEEE"], youtubeID: "PLSyntheticThird0001"))
+        ])
+        await library.runRefreshAllJob(account: partialSource) { _ in XCTFail("Partial removal and failure must not apply") }
+
+        let job = try XCTUnwrap(library.refreshJob)
+        XCTAssertFalse(job.isRunning)
+        XCTAssertEqual(partialSource.requests, [youtubePlaylist, "PLSyntheticSecond001"], "Batch-stopping failure must not fetch remaining playlists")
+        XCTAssertEqual(job.skippedCount, 2)
+        XCTAssertEqual(job.failedCount, 1)
+        XCTAssertEqual(job.stopReason, "Connection lost")
+        XCTAssertEqual(library.snapshot, before, "Partial responses and failures must leave saved playlists unchanged")
+    }
+
+    func testLiveQueueRefreshRespectsMaxAgeYearsFilter() throws {
+        let reference = try XCTUnwrap(PublicationDate.parse("2026-11-30T12:00:00.000Z"))
+        let library = NativeLibraryModel()
+        library.openDemo()
+        let fixture = NativeLibraryFixture.snapshot
+        let initial = [fixture.occurrences[0]]
+        let session = NativeListeningSession(items: initial, playlist: fixture.playlists[0], library: library, index: 0,
+                                             maxAgeYears: 5,
+            testHooks: .init(load: { _, _ in XCTFail("A queue update must not reload the current track") }, progress: { _ in (0, 100) }, draw: { 0 }))
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        defer { session.coordinator.stop(); withExtendedLifetime(window) {} }
+        session.coordinator.attach(window: window)
+        session.coordinator.player.onEvent?(.ready(1))
+
+        let recentNew = LibraryOccurrence(id: OccurrenceID("new-recent"), playlistId: fixture.playlists[0].id, youtubeId: "dQw4w9WgXcQ",
+                                          title: "Recent Track", channelTitle: "Synthetic", thumbnail: "", duration: 120, position: 1,
+                                          viewCount: nil, likeCount: nil, description: nil, tags: nil, categoryId: nil,
+                                          publishedAt: "2025-01-10T00:00:00.000Z")
+        let oldNew = LibraryOccurrence(id: OccurrenceID("new-old"), playlistId: fixture.playlists[0].id, youtubeId: "jNQXAC9IVRw",
+                                       title: "Old Track", channelTitle: "Synthetic", thumbnail: "", duration: 120, position: 2,
+                                       viewCount: nil, likeCount: nil, description: nil, tags: nil, categoryId: nil,
+                                       publishedAt: "2015-01-10T00:00:00.000Z")
+        XCTAssertTrue(session.applyRefresh(playlist: fixture.playlists[0],
+                                           occurrences: initial + [recentNew, oldNew],
+                                           added: [recentNew, oldNew],
+                                           draw: { 0 },
+                                           referenceDate: reference))
+        XCTAssertEqual(session.coordinator.queue.compactMap(\.localOccurrenceID), [initial[0].id, recentNew.id])
+    }
+
+    func testHomeSupportsListLayoutPreferenceWithoutOverflow() async throws {
+        for size in [NSSize(width: 1280, height: 860), NSSize(width: 480, height: 680)] {
+            let library = NativeLibraryModel()
+            let suite = "tubeshuffle-home-list-\(UUID().uuidString)"
+            let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+            preferences.set(NativePlaylistLayoutMode.list.rawValue, forKey: "native.playlistLayout")
+            var bounds: [String: CGRect] = [:]
+            let host = NSHostingView(rootView: NativeLibraryView(library: library, preferences: preferences) { bounds = $0 })
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.setContentSize(size)
+            window.orderBack(nil)
+            defer { window.close(); library.closeLibrary(); preferences.removePersistentDomain(forName: suite) }
+            try await Task.sleep(nanoseconds: 200_000_000)
+            library.openDemo()
+            try await Task.sleep(nanoseconds: 350_000_000)
+            host.layoutSubtreeIfNeeded()
+            let list = try XCTUnwrap(bounds["playlistList"], "\(size): list preference renders playlist rows")
+            XCTAssertGreaterThan(list.height, 40, "\(size)")
+            for (key, rect) in bounds {
+                XCTAssertGreaterThanOrEqual(rect.minX, -1, "\(size) \(key) overflows left")
+                XCTAssertLessThanOrEqual(rect.maxX, size.width + 1, "\(size) \(key) overflows right")
+            }
+        }
+    }
+
     // MARK: Fixtures
+
+    private final class BatchRefreshSource: NativePlaylistSource {
+        var canFetchPlaylists = true
+        var message: String?
+        let results: [String: NativePlaylistFetchResult]
+        var requests: [String] = []
+        init(results: [String: NativePlaylistFetchResult]) { self.results = results }
+        func fetchPlaylist(_ id: String) async -> YouTubePlaylistDTO? {
+            if case .success(let dto)? = results[id] { return dto }
+            return nil
+        }
+        func fetchPlaylistResult(_ id: String) async -> NativePlaylistFetchResult {
+            requests.append(id)
+            return results[id] ?? .failure(message: "Unexpected playlist", stopsBatch: false)
+        }
+    }
 
     private final class RefreshSource: NativePlaylistSource {
         var canFetchPlaylists = true

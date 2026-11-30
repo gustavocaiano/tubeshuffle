@@ -9,6 +9,7 @@ final class NativeLibraryModel: ObservableObject {
     @Published private(set) var isDemo = false
     @Published private(set) var busy = false
     @Published private(set) var refreshing: PlaylistID?
+    @Published private(set) var refreshJob: NativeRefreshAllJob?
     @Published private(set) var location = ""
     @Published private(set) var savedQueue: NativeSavedQueue?
     @Published var message: String?
@@ -22,7 +23,9 @@ final class NativeLibraryModel: ObservableObject {
     private let recents: NativeRecentLibrary?
     private var activeOperation: UUID?
     private var cancelCalculation: (() -> Void)?
+    private var refreshAllTask: Task<Void, Never>?
     private var choosingFile = false
+    var isRefreshJobRunning: Bool { refreshJob?.isRunning == true }
     #if DEBUG
     /// Tests answer file panels here instead of presenting them.
     var answerFilePanelForTesting: ((NSSavePanel) -> URL?)?
@@ -149,6 +152,7 @@ final class NativeLibraryModel: ObservableObject {
 
     func closeLibrary() {
         cancelCalculation?(); cancelCalculation = nil; activeOperation = nil; busy = false; refreshing = nil
+        refreshAllTask?.cancel(); refreshAllTask = nil; refreshJob = nil
         generation = UUID(); pendingImport = nil; savedQueue = nil; store = nil
         if let scopedURL { scopedURL.stopAccessingSecurityScopedResource() }
         scopedURL = nil; snapshot = .empty; isOpen = false; isDemo = false; location = ""; message = nil
@@ -218,7 +222,7 @@ final class NativeLibraryModel: ObservableObject {
     }
 
     func importPlaylist(_ input: String, account: any NativePlaylistSource) async -> PlaylistID? {
-        guard isOpen, !isDemo, !busy else { return nil }
+        guard isOpen, !isDemo, !busy, !isRefreshJobRunning else { return nil }
         guard let id = Self.playlistID(input) else { message = "Paste a public YouTube playlist link containing list=, or a playlist ID."; return nil }
         guard !snapshot.playlists.contains(where: { $0.youtubeId == id }) else {
             message = "This playlist is already in your library. Open it and choose Refresh to get its latest tracks."
@@ -247,12 +251,54 @@ final class NativeLibraryModel: ObservableObject {
         return nil
     }
 
+    /// Removes one saved playlist and its local listening history from this Mac.
+    /// Does not modify YouTube or cloud links. Returns true when removed.
+    @discardableResult
+    func removePlaylist(_ id: PlaylistID) -> Bool {
+        guard isOpen, !busy, let target = snapshot.playlists.first(where: { $0.id == id }) else { return false }
+        if isDemo {
+            snapshot = snapshot.removingPlaylist(id)
+            if let saved = savedQueue, PlaylistID(saved.playlistID) == id { savedQueue = nil }
+            markRemovedInRefreshJob(id)
+            message = "“\(target.title)” was removed from this demo library."
+            return true
+        }
+        guard let store else { return false }
+        do {
+            try store.removePlaylist(id)
+            snapshot = try store.snapshot()
+            var queueNote = ""
+            if let saved = savedQueue, PlaylistID(saved.playlistID) == id {
+                do {
+                    try store.removeSavedQueue()
+                    savedQueue = nil
+                } catch {
+                    savedQueue = nil
+                    queueNote = " The saved queue file could not be removed."
+                }
+            }
+            markRemovedInRefreshJob(id)
+            message = "“\(target.title)” was removed from this Mac.\(queueNote)"
+            return true
+        } catch {
+            message = "“\(target.title)” could not be removed safely. Your library was not changed."
+            return false
+        }
+    }
+
+    private func markRemovedInRefreshJob(_ id: PlaylistID) {
+        guard var job = refreshJob, let index = job.entries.firstIndex(where: { $0.id == id }),
+              !job.entries[index].isFinished else { return }
+        job.entries[index].status = .skipped("Removed from library")
+        refreshJob = job
+    }
+
     /// Brings one playlist up to date with YouTube: new tracks are added, tracks
     /// that left the playlist are removed (with their listening history) and
     /// every other track keeps its identity and history. Nothing changes if the
     /// fetch or the save fails.
     func refreshPlaylist(_ id: PlaylistID, account: any NativePlaylistSource) async -> NativePlaylistRefreshOutcome? {
-        guard isOpen, !isDemo, !busy, let current = snapshot.playlists.first(where: { $0.id == id }) else { return nil }
+        guard isOpen, !isDemo, !busy, !isRefreshJobRunning, let current = snapshot.playlists.first(where: { $0.id == id }) else { return nil }
         guard account.canFetchPlaylists else { message = "Wait for the current account operation before refreshing a playlist."; return nil }
         let epoch = generation
         let operation = beginOperation()
@@ -270,14 +316,168 @@ final class NativeLibraryModel: ObservableObject {
         return await applyPlaylistRefresh(current, dto: dto, operation: operation)
     }
 
+    /// Starts a tracked background job that refreshes every saved playlist one at
+    /// a time while keeping browsing and playback responsive.
+    func startRefreshAllJob(account: any NativePlaylistSource,
+                            didRefresh: @escaping (NativePlaylistRefreshOutcome) -> Void) {
+        guard isOpen, !isDemo, !busy, !isRefreshJobRunning, !snapshot.playlists.isEmpty else { return }
+        refreshAllTask?.cancel()
+        refreshAllTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runRefreshAllJob(account: account, didRefresh: didRefresh)
+        }
+    }
+
+    func cancelRefreshAllJob() {
+        guard var job = refreshJob, job.isRunning else { return }
+        job.cancelled = true
+        refreshJob = job
+        refreshAllTask?.cancel()
+    }
+
+    func dismissRefreshAllJob() {
+        guard refreshJob?.isRunning != true else { return }
+        refreshJob = nil
+    }
+
+    func runRefreshAllJob(account: any NativePlaylistSource,
+                          didRefresh: @escaping (NativePlaylistRefreshOutcome) -> Void) async {
+        guard isOpen, !isDemo, !busy, !isRefreshJobRunning else { return }
+        let targets = snapshot.playlists.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        guard !targets.isEmpty else { return }
+        guard account.canFetchPlaylists else {
+            message = "Wait for the current account operation before updating all playlists."
+            return
+        }
+        let jobID = UUID(), epoch = generation
+        refreshJob = NativeRefreshAllJob(
+            id: jobID,
+            entries: targets.map { .init(id: $0.id, title: $0.title, status: .pending) },
+            isRunning: true,
+            cancelled: false,
+            stopReason: nil
+        )
+        defer {
+            if refreshJob?.id == jobID {
+                if activeOperation == nil { refreshing = nil }
+                if var job = refreshJob, job.isRunning {
+                    let wasCancelled = Task.isCancelled || job.cancelled
+                    for idx in job.entries.indices where !job.entries[idx].isFinished {
+                        job.entries[idx].status = wasCancelled ? .cancelled : .skipped("Stopped early")
+                    }
+                    job.cancelled = wasCancelled
+                    job.isRunning = false
+                    refreshJob = job
+                }
+                refreshAllTask = nil
+            }
+        }
+
+        for (index, target) in targets.enumerated() {
+            while busy && generation == epoch && refreshJob?.id == jobID && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            guard generation == epoch, refreshJob?.id == jobID, !Task.isCancelled else { return }
+            guard let current = snapshot.playlists.first(where: { $0.id == target.id }) else {
+                updateRefreshJobEntry(jobID: jobID, index: index, status: .skipped("Removed from library"))
+                continue
+            }
+            updateRefreshJobEntry(jobID: jobID, index: index, status: .running)
+            refreshing = current.id
+            let fetchResult = await account.fetchPlaylistResult(current.youtubeId)
+            guard generation == epoch, refreshJob?.id == jobID, !Task.isCancelled else { return }
+            if refreshing == current.id { refreshing = nil }
+
+            switch fetchResult {
+            case .failure(let reason, let stopsBatch):
+                updateRefreshJobEntry(jobID: jobID, index: index, status: .failed(reason))
+                if stopsBatch {
+                    if var job = refreshJob, job.id == jobID {
+                        job.stopReason = reason
+                        for remaining in (index + 1)..<job.entries.count where !job.entries[remaining].isFinished {
+                            job.entries[remaining].status = .skipped("Not checked")
+                        }
+                        job.isRunning = false
+                        refreshJob = job
+                    }
+                    return
+                }
+            case .success(let dto):
+                let step = await applyJobPlaylistRefresh(current, dto: dto)
+                guard generation == epoch, refreshJob?.id == jobID, !Task.isCancelled else { return }
+                switch step {
+                case .applied(let outcome):
+                    didRefresh(outcome)
+                    if outcome.changesTracks {
+                        updateRefreshJobEntry(jobID: jobID, index: index,
+                                              status: .updated(added: outcome.added.count, removed: outcome.removed.count))
+                    } else {
+                        updateRefreshJobEntry(jobID: jobID, index: index, status: .upToDate)
+                    }
+                case .skipped(let reason):
+                    updateRefreshJobEntry(jobID: jobID, index: index, status: .skipped(reason))
+                case .failed(let reason):
+                    updateRefreshJobEntry(jobID: jobID, index: index, status: .failed(reason))
+                }
+            }
+        }
+
+        if var job = refreshJob, job.id == jobID {
+            job.isRunning = false
+            refreshJob = job
+        }
+    }
+
+    private func updateRefreshJobEntry(jobID: UUID, index: Int, status: NativeRefreshAllJob.Entry.Status) {
+        guard var job = refreshJob, job.id == jobID, job.entries.indices.contains(index) else { return }
+        job.entries[index].status = status
+        refreshJob = job
+    }
+
+    private enum JobRefreshStep {
+        case applied(NativePlaylistRefreshOutcome)
+        case skipped(String)
+        case failed(String)
+    }
+
+    private func applyJobPlaylistRefresh(_ playlist: LibraryPlaylist, dto: YouTubePlaylistDTO) async -> JobRefreshStep {
+        let epoch = generation
+        do {
+            let stamp = Self.timestamp(), convert = calculations.convertPlaylist, source = snapshot
+            let computed: (plan: PlaylistRefreshPlan, warnings: [PlaylistAPIImport.Warning]) = try await calculate(trackOperation: false) {
+                let fetched = try convert(playlist.youtubeId, dto, stamp)
+                let plan = try PlaylistRefreshPlan.make(existing: source, playlistId: playlist.id,
+                                                        fetched: fetched.snapshot, refreshedAt: stamp)
+                return (plan, fetched.warnings)
+            }
+            guard generation == epoch, !Task.isCancelled, let store else { return .skipped("Cancelled") }
+            guard snapshot.playlists.contains(playlist) else { return .skipped("Removed from library") }
+            if !computed.plan.removed.isEmpty && !computed.warnings.isEmpty {
+                return .skipped("Partial YouTube response — kept tracks safe")
+            }
+            try store.applyRefresh(computed.plan)
+            snapshot = try store.snapshot()
+            let queueKept = reconcileSavedQueue(after: computed.plan, store: store)
+            if !queueKept {
+                message = "The saved queue for “\(computed.plan.playlist.title)” could not be updated; start a new shuffle."
+            }
+            return .applied(NativePlaylistRefreshOutcome(playlist: computed.plan.playlist,
+                                                         added: computed.plan.added, removed: computed.plan.removed))
+        } catch PlaylistRefreshPlan.Failure.emptyResult {
+            return .skipped("No playable tracks returned")
+        } catch {
+            return .failed("Could not save changes safely")
+        }
+    }
+
     /// A launch pass uses one request at a time and yields to foreground library
     /// work. A failure that affects access to the service ends the pass.
     func refreshPlaylistsOnStartup(fetchPlaylist: (String) async throws -> YouTubePlaylistDTO,
                                    didRefresh: (NativePlaylistRefreshOutcome) -> Void) async {
-        guard isOpen, !isDemo else { return }
+        guard isOpen, !isDemo, !isRefreshJobRunning else { return }
         let epoch = generation
         for playlist in snapshot.playlists {
-            guard generation == epoch, !Task.isCancelled else { return }
+            guard generation == epoch, !Task.isCancelled, !isRefreshJobRunning else { return }
             guard !busy, snapshot.playlists.contains(playlist) else { continue }
             let dto: YouTubePlaylistDTO
             do {
@@ -287,7 +487,7 @@ final class NativeLibraryModel: ObservableObject {
             } catch {
                 return
             }
-            guard generation == epoch, !Task.isCancelled else { return }
+            guard generation == epoch, !Task.isCancelled, !isRefreshJobRunning else { return }
             guard !busy, snapshot.playlists.contains(playlist) else { continue }
             if let outcome = await applyPlaylistRefresh(playlist, dto: dto, operation: nil) {
                 didRefresh(outcome)
@@ -452,6 +652,103 @@ struct NativePlaylistRefreshOutcome {
     var changesTracks: Bool { !added.isEmpty || !removed.isEmpty }
 }
 
+/// Tracks a user-triggered Update All job that refreshes every saved playlist
+/// sequentially while recording per-playlist changes.
+struct NativeRefreshAllJob: Equatable, Identifiable {
+    struct Entry: Equatable, Identifiable {
+        enum Status: Equatable {
+            case pending
+            case running
+            case upToDate
+            case updated(added: Int, removed: Int)
+            case skipped(String)
+            case failed(String)
+            case cancelled
+        }
+
+        let id: PlaylistID
+        let title: String
+        var status: Status
+
+        var isFinished: Bool {
+            switch status {
+            case .pending, .running: return false
+            default: return true
+            }
+        }
+
+        var detailText: String {
+            switch status {
+            case .pending: return "Queued"
+            case .running: return "Updating…"
+            case .upToDate: return "Up to date"
+            case .updated(let added, let removed):
+                var parts: [String] = []
+                if added > 0 { parts.append("+\(added) added") }
+                if removed > 0 { parts.append("−\(removed) removed") }
+                return parts.isEmpty ? "Updated" : parts.joined(separator: ", ")
+            case .skipped(let reason): return reason
+            case .failed(let reason): return reason
+            case .cancelled: return "Cancelled"
+            }
+        }
+    }
+
+    let id: UUID
+    var entries: [Entry]
+    var isRunning: Bool
+    var cancelled: Bool
+    var stopReason: String?
+
+    var totalCount: Int { entries.count }
+    var completedCount: Int { entries.filter(\.isFinished).count }
+    var currentTitle: String? { entries.first(where: { $0.status == .running })?.title }
+    var totalAdded: Int {
+        entries.reduce(0) { sum, entry in
+            if case .updated(let added, _) = entry.status { return sum + added }
+            return sum
+        }
+    }
+    var totalRemoved: Int {
+        entries.reduce(0) { sum, entry in
+            if case .updated(_, let removed) = entry.status { return sum + removed }
+            return sum
+        }
+    }
+    var updatedCount: Int {
+        entries.filter { if case .updated = $0.status { return true }; return false }.count
+    }
+    var failedCount: Int {
+        entries.filter { if case .failed = $0.status { return true }; return false }.count
+    }
+    var skippedCount: Int {
+        entries.filter { if case .skipped = $0.status { return true }; return false }.count
+    }
+
+    var summaryLine: String {
+        if isRunning {
+            let active = min(completedCount + 1, max(1, totalCount))
+            if let currentTitle { return "Updating \(active) of \(totalCount) · \(currentTitle)" }
+            return "Updating \(completedCount) of \(totalCount) playlists…"
+        }
+        if cancelled {
+            return "Update stopped (\(completedCount) of \(totalCount) checked)"
+        }
+        if let stopReason, failedCount > 0 {
+            return stopReason
+        }
+        var parts: [String] = []
+        if totalAdded > 0 { parts.append("+\(totalAdded) new") }
+        if totalRemoved > 0 { parts.append("−\(totalRemoved) removed") }
+        if failedCount > 0 { parts.append("\(failedCount) failed") }
+        if skippedCount > 0 { parts.append("\(skippedCount) skipped") }
+        if parts.isEmpty {
+            return "All \(totalCount) playlist\(totalCount == 1 ? "" : "s") are up to date."
+        }
+        return "Updated \(totalCount) playlist\(totalCount == 1 ? "" : "s") · " + parts.joined(separator: " · ")
+    }
+}
+
 /// Remembers the library folder the user last created or opened, as a
 /// security-scoped bookmark, so the next launch reopens it without a file panel.
 /// Only the location is stored; explicitly closing the library forgets it.
@@ -485,6 +782,9 @@ struct NativeLibraryCalculations {
     var buildQueue: @Sendable (LibrarySnapshot, PlaylistID, LibraryQueueBuilder.Mode, Bool) -> [LibraryOccurrence] = {
         LibraryQueueBuilder.build(snapshot: $0, playlistId: $1, mode: $2, excludeWatched: $3, draw: { Double.random(in: 0..<1) })
     }
+    var buildFilteredQueue: @Sendable (LibrarySnapshot, PlaylistID, LibraryQueueBuilder.Mode, Bool, Int?, Date) -> [LibraryOccurrence] = {
+        LibraryQueueBuilder.build(snapshot: $0, playlistId: $1, mode: $2, excludeWatched: $3, maxAgeYears: $4, referenceDate: $5, draw: { Double.random(in: 0..<1) })
+    }
 }
 
 @MainActor
@@ -493,25 +793,36 @@ final class NativeQueuePreparation: ObservableObject {
     private let calculations: NativeLibraryCalculations
     private var operation: UUID?
     private var worker: Task<[LibraryOccurrence], Never>?
+    private var activeFilter: (excludeWatched: Bool, maxAgeYears: Int?)?
 
     init(calculations: NativeLibraryCalculations = .init()) { self.calculations = calculations }
 
     func cancel() {
-        operation = nil; worker?.cancel(); worker = nil; busy = false
+        operation = nil; worker?.cancel(); worker = nil; activeFilter = nil; busy = false
+    }
+
+    func cancelIfMismatch(excludeWatched: Bool, maxAgeYears: Int?) {
+        guard let activeFilter else { return }
+        if activeFilter.excludeWatched != excludeWatched || activeFilter.maxAgeYears != maxAgeYears {
+            cancel()
+        }
     }
 
     func prepare(snapshot: LibrarySnapshot, playlist: PlaylistID, mode: LibraryQueueBuilder.Mode,
-                 excludeWatched: Bool) async -> [LibraryOccurrence]? {
+                 excludeWatched: Bool, maxAgeYears: Int? = nil, referenceDate: Date = Date()) async -> [LibraryOccurrence]? {
         cancel()
-        let token = UUID(), build = calculations.buildQueue
-        operation = token; busy = true
+        let token = UUID(), build = calculations.buildQueue, buildFiltered = calculations.buildFilteredQueue
+        operation = token; activeFilter = (excludeWatched, maxAgeYears); busy = true
         let task = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled else { return [LibraryOccurrence]() }
+            if let maxAgeYears, maxAgeYears > 0 {
+                return buildFiltered(snapshot, playlist, mode, excludeWatched, maxAgeYears, referenceDate)
+            }
             return build(snapshot, playlist, mode, excludeWatched)
         }
         worker = task
         defer {
-            if operation == token { operation = nil; worker = nil; busy = false }
+            if operation == token { operation = nil; worker = nil; activeFilter = nil; busy = false }
         }
         let items = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         guard operation == token, !Task.isCancelled, !task.isCancelled else { return nil }
@@ -545,10 +856,18 @@ enum NativeLibraryFixture {
         let playlist = LibraryPlaylist(id: id, youtubeId: "PL_DEMO_ONLY_01", title: "A little room to shuffle",
             description: "Synthetic library for interface checks", thumbnail: nil, channelTitle: "Demo", videoCount: 6, createdAt: date, updatedAt: date)
         let videos = ["ScMzIvxBSi4", "jNQXAC9IVRw", "dQw4w9WgXcQ", "M7lc1UVf-VE", "aqz-KE-bpKQ", "ScMzIvxBSi4"]
+        let published = [
+            "2025-06-15T12:00:00.000Z",
+            "2005-04-23T03:31:52.000Z",
+            "2009-10-25T06:57:33.000Z",
+            "2023-03-10T18:00:00.000Z",
+            "2024-08-20T09:30:00.000Z",
+            "2022-11-01T15:00:00.000Z"
+        ]
         let items = videos.enumerated().map { index, video in
             LibraryOccurrence(id: OccurrenceID("demo-occurrence-\(index)"), playlistId: id, youtubeId: video,
                 title: ["A little room to shuffle — playback sample", "Me at the zoo", "Never Gonna Give You Up — Rick Astley", "YouTube player · public example", "Big Buck Bunny · Blender Foundation", "Another listen — repeated occurrence"][index], channelTitle: "Public playback example", thumbnail: "https://i.ytimg.com/vi/\(video)/hqdefault.jpg", duration: 0, position: index,
-                viewCount: nil, likeCount: nil, description: nil, tags: nil, categoryId: nil, publishedAt: nil)
+                viewCount: nil, likeCount: nil, description: nil, tags: nil, categoryId: nil, publishedAt: published[index])
         }
         return LibrarySnapshot(playlists: [playlist], occurrences: items, history: [])
     }()
