@@ -9,32 +9,33 @@ struct NativePlayerViewControls: View {
     var compact = false
     var stacked = false
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 10))
-            layout {
-                HStack(spacing: 3) {
-                    viewButton("Video", symbol: "video", selected: !focus) { focus = false }
-                    viewButton("Focus", symbol: "headphones", selected: focus) { focus = true }
-                }.padding(compact ? 3 : 4).background(.black.opacity(0.30), in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(NativeUIStyle.border))
-                HStack(spacing: 10) {
-                    Spacer(minLength: 4)
-                    Toggle("Artwork", isOn: $showArtwork).toggleStyle(NativeSwitch()).font(.system(size: 11))
-                    Button { stage.toggle() } label: { Label(stage ? "Exit Stage" : "Stage", systemImage: stage ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }
-                        .buttonStyle(NativeActionStyle()).help("Expand the player; Escape returns to your queue")
-                }
-            }.frame(height: stacked ? 74 : (compact ? 36 : 40))
-            if !compact {
-                Text(focus ? "Just the music and your queue. Switch to Video to watch." : "Watch the video, or choose Focus for a quieter listening view.")
-                    .font(.system(size: 11)).foregroundStyle(NativeUIStyle.secondary).lineLimit(1)
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            HStack(spacing: 3) {
+                NativeSegmentedOptionButton(symbol: "video", label: "Video", selected: !focus, compact: compact) { focus = false }
+                NativeSegmentedOptionButton(symbol: "headphones", label: "Focus", selected: focus, compact: compact) { focus = true }
+            }.padding(3).background(.black.opacity(0.30), in: RoundedRectangle(cornerRadius: 11))
+                .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(NativeUIStyle.border))
+            HStack(spacing: 6) {
+                if !stacked { Spacer(minLength: 4) }
+                NativeHoverActionButton(
+                    symbol: showArtwork ? "photo" : "photo.slash",
+                    label: showArtwork ? "Hide artwork" : "Show artwork",
+                    helpText: showArtwork ? "Hide thumbnails" : "Show thumbnails",
+                    active: showArtwork,
+                    compact: true
+                ) { showArtwork.toggle() }
+                NativeHoverActionButton(
+                    symbol: stage ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                    label: stage ? "Exit Stage" : "Stage",
+                    helpText: stage ? "Return to queue (Esc)" : "Expand player (Esc to exit)",
+                    active: stage,
+                    compact: true
+                ) { stage.toggle() }
             }
-        }.nativeBounds("viewControls")
-    }
-    private func viewButton(_ title: String, symbol: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Label(title, systemImage: symbol).font(.system(size: 12, weight: .medium)).padding(.horizontal, 12).frame(height: compact ? 28 : 32)
-            .foregroundStyle(selected ? Color.black : NativeUIStyle.secondary)
-            .background(selected ? Color.white : .clear, in: RoundedRectangle(cornerRadius: 9))
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+        }
+        .frame(height: stacked ? 70 : (compact ? 34 : 38))
+        .nativeBounds("viewControls")
     }
 }
 
@@ -52,12 +53,23 @@ struct NativeNowPlaying: View {
     let caption: String
     let title: String
     let channel: String
+    var publishedAt: String? = nil
     var compact = false
     var body: some View {
+        let published = PublicationDate.shortLabel(publishedAt)
         VStack(alignment: .leading, spacing: compact ? 4 : 6) {
             Text(caption).font(.system(size: compact ? 9 : 10)).foregroundStyle(.white.opacity(0.45))
             Text(title).font(.system(size: compact ? 15 : 17, weight: .semibold)).tracking(-0.3).lineLimit(1)
-            Text(channel).font(.system(size: compact ? 11 : 12)).foregroundStyle(NativeUIStyle.secondary).lineLimit(1)
+            HStack(spacing: 6) {
+                Text(channel).lineLimit(1)
+                if let published {
+                    Text("·")
+                    HStack(spacing: 3) {
+                        Image(systemName: "calendar").font(.system(size: compact ? 9 : 10))
+                        Text(published)
+                    }.lineLimit(1).fixedSize()
+                }
+            }.font(.system(size: compact ? 11 : 12)).foregroundStyle(NativeUIStyle.secondary)
         }.frame(maxWidth: .infinity, minHeight: compact ? 48 : 64, maxHeight: compact ? 48 : 64, alignment: .leading)
     }
 }
@@ -90,7 +102,7 @@ struct NativeIdleDeck: View {
             }.frame(width: focus ? metrics.playerWidth - metrics.cardInset * 2 : metrics.videoWidth, height: metrics.mediaHeight)
                 .background(focus ? Color.clear : Color.black).clipShape(RoundedRectangle(cornerRadius: 14))
                 .accessibilityIdentifier("player.viewport").nativeBounds("media").frame(maxWidth: .infinity)
-            NativeNowPlaying(caption: "Ready to listen · \(count) videos", title: item?.title ?? "Your next listen starts here", channel: item?.channelTitle ?? "Choose a playlist from your library", compact: metrics.compactChrome)
+            NativeNowPlaying(caption: "Ready to listen · \(count) videos", title: item?.title ?? "Your next listen starts here", channel: item?.channelTitle ?? "Choose a playlist from your library", publishedAt: item?.publishedAt, compact: metrics.compactChrome)
             VStack(spacing: metrics.compactChrome ? 6 : 8) {
                 Rectangle().fill(NativeUIStyle.border).frame(height: 1)
                 HStack(spacing: 10) {
@@ -139,8 +151,10 @@ struct NativeLiveDeck: View {
                 }
             }.frame(height: metrics.mediaHeight).frame(maxWidth: .infinity).clipped().nativeBounds("media")
             let position = "Track \(coordinator.index + 1) of \(coordinator.queue.count)"
+            let currentOccurrence = session.displayOccurrence(for: current)
             NativeNowPlaying(caption: coordinator.recoveryRequired ? position : "Now playing · \(position)",
-                title: current.title ?? current.videoID, channel: current.channel ?? session.playlist.title, compact: metrics.compactChrome)
+                title: current.title ?? current.videoID, channel: current.channel ?? session.playlist.title,
+                publishedAt: currentOccurrence?.publishedAt, compact: metrics.compactChrome)
             if let recovery = coordinator.recovery {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(recovery.message).font(.system(size: 12)).foregroundStyle(NativeUIStyle.secondary)
@@ -233,6 +247,8 @@ struct NativeLiveQueue: View {
     let showArtwork: Bool
     let demo: Bool
     let height: CGFloat
+    var filterLabel: String? = nil
+    var clearFilter: (() -> Void)? = nil
     var revealPlayer: () -> Void
     var body: some View {
         let playsInBrowser = coordinator.canSelectForBrowser && !session.canRestartAutomatically
@@ -241,6 +257,8 @@ struct NativeLiveQueue: View {
             canSelect: coordinator.canTransport || playsInBrowser, playsInBrowser: playsInBrowser,
             status: coordinator.recoveryRequired ? nil : coordinator.status,
             suggested: Set(session.suggestionsByItem.keys.map { NativeListeningSession.displayID(forItem: $0) }),
+            filterLabel: filterLabel,
+            clearFilter: clearFilter,
             select: { index in
                 if playsInBrowser {
                     if let url = browserPlaybackURL(coordinator, index: index) { openURL(url) }
@@ -316,6 +334,8 @@ struct NativeQueueCard: View {
     var status: String? = nil
     /// Rows that are suggestions played next rather than playlist tracks.
     var suggested: Set<OccurrenceID> = []
+    var filterLabel: String? = nil
+    var clearFilter: (() -> Void)? = nil
     let select: (Int) -> Void
 
     var body: some View {
@@ -323,7 +343,7 @@ struct NativeQueueCard: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Queue").font(.system(size: 14, weight: .semibold))
-                    Text(currentIndex.map { "Track \($0 + 1) of \(items.count)" } ?? "Pick a track or shuffle to start")
+                    Text(currentIndex.map { "Track \($0 + 1) of \(items.count)" } ?? (items.isEmpty ? "No matching tracks" : "Pick a track or shuffle to start"))
                         .font(.system(size: 10)).foregroundStyle(NativeUIStyle.secondary)
                     if playsInBrowser {
                         Text("Choose a track to play in your browser.")
@@ -333,6 +353,23 @@ struct NativeQueueCard: View {
                 Spacer(minLength: 8)
                 Text("\(items.count) videos").font(.system(size: 10, weight: .medium)).padding(.horizontal, 8).padding(.vertical, 4)
                     .background(.white.opacity(0.09), in: Capsule())
+            }
+            if let filterLabel {
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease").font(.system(size: 10, weight: .semibold))
+                    Text(filterLabel).font(.system(size: 10, weight: .medium)).lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let clearFilter {
+                        Button(action: clearFilter) {
+                            Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                                .frame(width: 18, height: 18)
+                                .background(.white.opacity(0.12), in: Circle())
+                        }.buttonStyle(.plain).help("Clear filter").accessibilityLabel("Clear filter")
+                    }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(NativeUIStyle.border))
             }
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
@@ -369,6 +406,7 @@ private struct NativeQueueRow: View {
     let select: (Int) -> Void
 
     var body: some View {
+        let published = PublicationDate.shortLabel(item.publishedAt)
         HStack(spacing: 0) {
             Button { select(index) } label: {
                 HStack(spacing: 10) {
@@ -377,15 +415,32 @@ private struct NativeQueueRow: View {
                             .frame(width: 46, height: 46)
                             .overlay { if active { Image(systemName: "waveform").font(.system(size: 18, weight: .bold)).shadow(color: .black, radius: 4) } }
                     }
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(item.title).font(.system(size: 12, weight: active ? .semibold : .regular)).lineLimit(2)
-                            .foregroundStyle(.white.opacity(active ? 1 : 0.72)).frame(maxWidth: .infinity, alignment: .leading)
-                        Text("\(index + 1) · \(suggested ? "Suggestion · " : "")\(item.channelTitle)\(item.duration > 0 ? " · " + nativeTimeLabel(item.duration) : "")")
-                            .font(.system(size: 10)).foregroundStyle(.white.opacity(0.42)).lineLimit(1)
+                            .foregroundStyle(.white.opacity(active ? 1 : 0.76)).frame(maxWidth: .infinity, alignment: .leading)
+                        Text("\(index + 1) · \(suggested ? "Suggestion · " : "")\(item.channelTitle)")
+                            .font(.system(size: 10)).foregroundStyle(.white.opacity(0.46)).lineLimit(1)
+                        if let published {
+                            HStack(spacing: 4) {
+                                Image(systemName: "calendar").font(.system(size: 9))
+                                Text(published)
+                                if item.duration > 0 {
+                                    Text("·")
+                                    Text(nativeTimeLabel(item.duration)).monospacedDigit()
+                                }
+                            }
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(active ? 0.68 : 0.44))
+                            .lineLimit(1)
+                        } else if item.duration > 0 {
+                            Text(nativeTimeLabel(item.duration))
+                                .font(.system(size: 10)).monospacedDigit()
+                                .foregroundStyle(.white.opacity(0.42)).lineLimit(1)
+                        }
                     }
-                }.padding(.leading, 10).padding(.vertical, 10).contentShape(Rectangle())
+                }.padding(.leading, 10).padding(.vertical, 9).contentShape(Rectangle())
             }.buttonStyle(.plain).disabled(!canSelect)
-                .accessibilityLabel("\(index + 1). \(item.title), \(suggested ? "suggestion, " : "")\(item.channelTitle)")
+                .accessibilityLabel("\(index + 1). \(item.title), \(suggested ? "suggestion, " : "")\(item.channelTitle)\(published.map { ", published \($0)" } ?? "")")
                 .accessibilityHint(playsInBrowser ? "Plays in your browser" : "")
                 .accessibilityAddTraits(active ? .isSelected : [])
                 #if DEBUG
@@ -402,6 +457,124 @@ private struct NativeQueueRow: View {
         .background(active ? Color.white.opacity(0.13) : Color.clear, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(active ? Color.white.opacity(0.14) : .clear))
         .overlay(alignment: .leading) { if active { Capsule().fill(.white).frame(width: 3).padding(.vertical, 12) } }
+    }
+}
+
+/// Popover for filtering a playlist's queue by video publication age and watched status.
+struct NativeQueueFilterPopover: View {
+    static let agePresets = [1, 2, 5, 10]
+
+    @Binding var maxAgeYears: Int?
+    @Binding var excludeWatched: Bool
+    let totalCount: Int
+    let matchingCount: Int
+    let inOrder: Bool
+    let apply: () -> Void
+    @State private var customYears: Int
+
+    init(maxAgeYears: Binding<Int?>, excludeWatched: Binding<Bool>, totalCount: Int, matchingCount: Int,
+         inOrder: Bool, apply: @escaping () -> Void) {
+        _maxAgeYears = maxAgeYears
+        _excludeWatched = excludeWatched
+        self.totalCount = totalCount
+        self.matchingCount = matchingCount
+        self.inOrder = inOrder
+        self.apply = apply
+        _customYears = State(initialValue: max(1, min(50, maxAgeYears.wrappedValue ?? 5)))
+    }
+
+    private var hasFilter: Bool { maxAgeYears != nil || excludeWatched }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Filter playlist", systemImage: "line.3.horizontal.decrease.circle")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text("\(matchingCount) of \(totalCount)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(.white.opacity(0.10), in: Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Published within").font(.system(size: 11, weight: .semibold)).foregroundStyle(NativeUIStyle.secondary)
+                HStack(spacing: 6) {
+                    ageChip("Any", years: nil)
+                    ForEach(Self.agePresets, id: \.self) { years in
+                        ageChip("< \(years)y", years: years)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Text("Custom:").font(.system(size: 11)).foregroundStyle(NativeUIStyle.secondary)
+                    Stepper(value: $customYears, in: 1...50) {
+                        Text("< \(customYears) year\(customYears == 1 ? "" : "s")")
+                            .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                    }
+                    .onChange(of: customYears) { _, value in
+                        if maxAgeYears != nil { maxAgeYears = value }
+                    }
+                    Spacer(minLength: 4)
+                    if maxAgeYears != customYears {
+                        Button("Use") { maxAgeYears = customYears }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(.white.opacity(0.12), in: Capsule())
+                    }
+                }
+            }
+
+            Rectangle().fill(NativeUIStyle.border).frame(height: 1)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Skip watched").font(.system(size: 12, weight: .medium))
+                    Text("Exclude completed tracks.").font(.system(size: 10)).foregroundStyle(NativeUIStyle.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: $excludeWatched).toggleStyle(NativeSwitch()).accessibilityLabel("Skip watched")
+            }
+
+            if matchingCount == 0 && maxAgeYears != nil {
+                Text("Only videos with a known publication date match age filters. Refresh this playlist if dates are missing.")
+                    .font(.system(size: 11)).foregroundStyle(.yellow.opacity(0.85))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 8) {
+                if hasFilter {
+                    Button("Clear") { maxAgeYears = nil; excludeWatched = false }
+                        .buttonStyle(NativeActionStyle())
+                }
+                Button(action: apply) {
+                    Label(matchingCount == 0 ? "No matching tracks" : (inOrder ? "Play \(matchingCount) in order" : "Shuffle \(matchingCount) tracks"),
+                          systemImage: inOrder ? "list.number" : "shuffle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(NativeActionStyle(prominent: true))
+                .disabled(matchingCount == 0)
+            }
+        }
+        .padding(16)
+        .frame(width: 310)
+        .background(NativeUIStyle.background)
+        .foregroundStyle(.white)
+        .tint(.white)
+    }
+
+    private func ageChip(_ title: String, years: Int?) -> some View {
+        let selected = maxAgeYears == years
+        return Button(title) {
+            maxAgeYears = years
+            if let years { customYears = years }
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 11, weight: selected ? .semibold : .medium))
+        .padding(.horizontal, 9).frame(height: 28)
+        .foregroundStyle(selected ? .black : .white.opacity(0.82))
+        .background(selected ? Color.white : Color.white.opacity(0.08), in: Capsule())
+        .overlay(Capsule().strokeBorder(selected ? Color.clear : NativeUIStyle.border))
     }
 }
 

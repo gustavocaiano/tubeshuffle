@@ -10,11 +10,12 @@ final class LibraryQueueBuilderTests: XCTestCase {
     private func occurrence(_ id: String, playlist: String = "p", title: String = "Title",
                             channel: String = "Channel", description: String? = nil,
                             tags: [String]? = nil, category: String? = nil,
-                            duration: Double = 0, position: Int = 42) -> LibraryOccurrence {
+                            duration: Double = 0, position: Int = 42,
+                            publishedAt: String? = "date") -> LibraryOccurrence {
         LibraryOccurrence(id: OccurrenceID(id), playlistId: PlaylistID(playlist), youtubeId: "same-video",
                           title: title, channelTitle: channel, thumbnail: "thumb", duration: duration,
                           position: position, viewCount: 123, likeCount: 45, description: description,
-                          tags: tags, categoryId: category, publishedAt: "date")
+                          tags: tags, categoryId: category, publishedAt: publishedAt)
     }
 
     private func watched(_ id: String, playlist: String = "p", completed: Bool = true) -> LibraryHistoryEvent {
@@ -155,6 +156,49 @@ final class LibraryQueueBuilderTests: XCTestCase {
         for mode in [LibraryQueueBuilder.Mode.normal, .smart, .inOrder] {
             XCTAssertEqual(LibraryQueueBuilder.build(snapshot: snapshot, playlistId: PlaylistID(composed), mode: mode, excludeWatched: true) { 0 }, [b])
             XCTAssertEqual(LibraryQueueBuilder.build(snapshot: snapshot, playlistId: PlaylistID(decomposed), mode: mode, excludeWatched: true) { 0 }, [c])
+        }
+    }
+
+    func testPublicationDateParsingFormattingAndAgeCutoff() throws {
+        XCTAssertEqual(PublicationDate.shortLabel("2020-01-02T00:00:00.000Z"), "Jan 2, 2020")
+        XCTAssertEqual(PublicationDate.shortLabel("2024-11-30T23:59:59Z"), "Nov 30, 2024")
+        XCTAssertEqual(PublicationDate.shortLabel("2020-01-02T01:00:00+02:00"), "Jan 1, 2020")
+        XCTAssertNil(PublicationDate.shortLabel(nil))
+        XCTAssertNil(PublicationDate.shortLabel("not-a-date"))
+        XCTAssertNil(PublicationDate.shortLabel("2020-02-31T00:00:00Z"))
+        XCTAssertNil(PublicationDate.shortLabel("2020-01-02T00:00:00-00:00"))
+
+        let reference = try XCTUnwrap(PublicationDate.parse("2026-11-30T12:00:00.000Z"))
+        XCTAssertTrue(PublicationDate.isWithinLastYears(5, publishedAt: "2021-11-30T12:00:00.000Z", referenceDate: reference))
+        XCTAssertFalse(PublicationDate.isWithinLastYears(5, publishedAt: "2021-11-30T11:59:59.000Z", referenceDate: reference))
+        XCTAssertTrue(PublicationDate.isWithinLastYears(5, publishedAt: "2025-05-01T00:00:00.000Z", referenceDate: reference))
+        XCTAssertFalse(PublicationDate.isWithinLastYears(5, publishedAt: "2018-01-01T00:00:00.000Z", referenceDate: reference))
+        XCTAssertFalse(PublicationDate.isWithinLastYears(5, publishedAt: nil, referenceDate: reference))
+    }
+
+    func testMaxAgeYearsFilterCombinesWithModesAndSkipWatched() throws {
+        let reference = try XCTUnwrap(PublicationDate.parse("2026-11-30T12:00:00.000Z"))
+        let recentA = occurrence("recent-a", position: 0, publishedAt: "2025-06-15T12:00:00.000Z")
+        let recentB = occurrence("recent-b", position: 1, publishedAt: "2022-03-10T18:00:00.000Z")
+        let old = occurrence("old", position: 2, publishedAt: "2019-01-01T00:00:00.000Z")
+        let unknown = occurrence("unknown", position: 3, publishedAt: nil)
+        let snapshot = LibrarySnapshot(playlists: [playlist()],
+                                       occurrences: [recentA, recentB, old, unknown],
+                                       history: [watched("recent-a")])
+
+        for mode in [LibraryQueueBuilder.Mode.normal, .smart, .inOrder] {
+            let within5 = LibraryQueueBuilder.build(snapshot: snapshot, playlistId: PlaylistID("p"), mode: mode,
+                                                    excludeWatched: false, maxAgeYears: 5, referenceDate: reference) { 0 }
+            XCTAssertEqual(Set(within5.map(\.id)), Set([recentA.id, recentB.id]))
+
+            let unwatchedWithin5 = LibraryQueueBuilder.build(snapshot: snapshot, playlistId: PlaylistID("p"), mode: mode,
+                                                             excludeWatched: true, maxAgeYears: 5, referenceDate: reference) { 0 }
+            XCTAssertEqual(unwatchedWithin5, [recentB])
+
+            let failDraw: () -> Double = { XCTFail("Empty age-filtered pool consumes no draws"); return 0 }
+            let within1 = LibraryQueueBuilder.build(snapshot: snapshot, playlistId: PlaylistID("p"), mode: mode,
+                                                    excludeWatched: false, maxAgeYears: 1, referenceDate: reference, draw: failDraw)
+            XCTAssertTrue(within1.isEmpty)
         }
     }
 }

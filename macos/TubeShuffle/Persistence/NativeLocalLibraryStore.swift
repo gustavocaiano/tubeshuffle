@@ -233,6 +233,33 @@ final class NativeLocalLibraryStore: @preconcurrency LibraryRepository {
         }
     }
 
+    // Removes one playlist together with its occurrences and listening history.
+    // All other playlists and history remain untouched. One save, or nothing.
+    func removePlaylist(_ id: PlaylistID) throws {
+        let existing = try snapshot()
+        guard existing.playlists.contains(where: { $0.id == id }) else { throw Failure.invalidSnapshot }
+        try validate(existing.removingPlaylist(id), limits: limits)
+        let playlistKey = LibraryStorageKey.encode(id.rawValue)
+        do {
+            let playlists = try boundedFetch(StoredPlaylist.self, limit: limits.playlists)
+            guard let stored = playlists.first(where: { $0.key == playlistKey }) else { throw Failure.invalidSnapshot }
+            var removedOccurrenceKeys = Set<String>()
+            for record in try boundedFetch(StoredOccurrence.self, limit: limits.occurrences) where record.playlistKey == playlistKey {
+                removedOccurrenceKeys.insert(record.key)
+                context.delete(record)
+            }
+            for record in try boundedFetch(StoredHistoryEvent.self, limit: limits.history)
+                where record.playlistKey == playlistKey || removedOccurrenceKeys.contains(record.videoKey) {
+                context.delete(record)
+            }
+            context.delete(stored)
+            try context.save()
+        } catch {
+            context.rollback()
+            throw (error as? Failure) ?? Failure.saveFailed
+        }
+    }
+
     // Completion refers to one exact local occurrence. Repeating the same
     // event ID with byte-for-byte equivalent values is idempotent; a reused ID
     // with different values is ambiguous and rejected without overwriting it.

@@ -19,6 +19,9 @@ final class NativeListeningSession: Identifiable {
     /// The queue plays the playlist in its own order (In order, or the idle Play
     /// control), so a refresh puts new tracks at their place in the playlist.
     let inOrder: Bool
+    /// Optional publication-age filter active when this queue was built.
+    let maxAgeYears: Int?
+    let excludeWatched: Bool
     private(set) var occurrencesByID: [OccurrenceID: LibraryOccurrence]
     /// Suggestions in the queue, by queue item ID.
     private(set) var suggestionsByItem: [Int: SuggestedVideoDTO] = [:]
@@ -29,15 +32,21 @@ final class NativeListeningSession: Identifiable {
     private var readySubscription: AnyCancellable?
 
     convenience init(items: [LibraryOccurrence], playlist: LibraryPlaylist, library: NativeLibraryModel, index: Int = 0,
-                     autoplay: Bool = false, volume: Double = 1, inOrder: Bool = false, testHooks: PlayerCoordinator.TestHooks? = nil) {
+                     autoplay: Bool = false, volume: Double = 1, inOrder: Bool = false,
+                     maxAgeYears: Int? = nil, excludeWatched: Bool = false,
+                     testHooks: PlayerCoordinator.TestHooks? = nil) {
         self.init(entries: items.map { Entry.occurrence($0) }, playlist: playlist, library: library, index: index,
-                  autoplay: autoplay, volume: volume, inOrder: inOrder, testHooks: testHooks)
+                  autoplay: autoplay, volume: volume, inOrder: inOrder,
+                  maxAgeYears: maxAgeYears, excludeWatched: excludeWatched, testHooks: testHooks)
     }
 
     init(entries: [Entry], playlist: LibraryPlaylist, library: NativeLibraryModel, index: Int = 0, autoplay: Bool = false,
-         volume: Double = 1, inOrder: Bool = false, testHooks: PlayerCoordinator.TestHooks? = nil, hasRestarted: Bool = false) {
+         volume: Double = 1, inOrder: Bool = false, maxAgeYears: Int? = nil, excludeWatched: Bool = false,
+         testHooks: PlayerCoordinator.TestHooks? = nil, hasRestarted: Bool = false) {
         self.playlist = playlist
         self.inOrder = inOrder
+        self.maxAgeYears = maxAgeYears
+        self.excludeWatched = excludeWatched
         self.hasRestarted = hasRestarted
         self.testHooks = testHooks
         libraryGeneration = library.generation
@@ -97,7 +106,8 @@ final class NativeListeningSession: Identifiable {
         coordinator.stop()
         return NativeListeningSession(entries: entries, playlist: playlist, library: library,
             index: coordinator.index, autoplay: !automatically || initialPlayRequested, volume: coordinator.volume,
-            inOrder: inOrder, testHooks: testHooks, hasRestarted: true)
+            inOrder: inOrder, maxAgeYears: maxAgeYears, excludeWatched: excludeWatched,
+            testHooks: testHooks, hasRestarted: true)
     }
 
     /// Brings the live queue up to date after its playlist was refreshed without
@@ -110,7 +120,8 @@ final class NativeListeningSession: Identifiable {
     /// queue was left unchanged.
     @discardableResult
     func applyRefresh(playlist updated: LibraryPlaylist, occurrences: [LibraryOccurrence], added: [LibraryOccurrence],
-                      draw: () -> Double = { Double.random(in: 0..<1) }) -> Bool {
+                      draw: () -> Double = { Double.random(in: 0..<1) },
+                      referenceDate: Date = Date()) -> Bool {
         var latest: [OccurrenceID: LibraryOccurrence] = [:]
         for item in occurrences { latest[item.id] = item }
         let queue = coordinator.queue, current = coordinator.index
@@ -126,6 +137,10 @@ final class NativeListeningSession: Identifiable {
         var nextID = (queue.map(\.id).max() ?? -1) + 1
         let queued = Set(queue.compactMap(\.localOccurrenceID))
         for value in added where !queued.contains(value.id) && latest[value.id] != nil {
+            if let maxAgeYears,
+               !PublicationDate.isWithinLastYears(maxAgeYears, publishedAt: value.publishedAt, referenceDate: referenceDate) {
+                continue
+            }
             let slot: Int
             if inOrder {
                 // Before the first upcoming track that comes later in the playlist.
@@ -191,7 +206,7 @@ final class NativeListeningSession: Identifiable {
             return LibraryOccurrence(id: Self.displayID(forItem: item.id), playlistId: playlist.id, youtubeId: value.youtubeId,
                                      title: value.title, channelTitle: value.channelTitle, thumbnail: value.thumbnail,
                                      duration: value.duration, position: -1, viewCount: nil, likeCount: nil, description: nil,
-                                     tags: nil, categoryId: nil, publishedAt: nil)
+                                     tags: nil, categoryId: nil, publishedAt: value.publishedAt)
         case nil:
             return nil
         }
@@ -309,7 +324,11 @@ struct NativeLibraryView: View {
     @State private var showingAccount = false
     @State private var showingImport = false
     @State private var importNextStep: ImportNextStep?
+    @State private var showingPreferences = false
+    @State private var openShortcutsAfterPreferences = false
     @State private var showingShortcuts = false
+    @State private var showingFilterPopover = false
+    @State private var playlistToRemove: LibraryPlaylist?
     @State private var playlistInput = ""
     @State private var suggestions: [SuggestedVideoDTO] = []
     @State private var suggestionsMessage: String?
@@ -320,12 +339,14 @@ struct NativeLibraryView: View {
     @AppStorage private var showArtwork: Bool
     @AppStorage private var focus: Bool
     @AppStorage private var zoom: Double
+    @AppStorage private var playlistLayout: String
+    @AppStorage private var ageFiltersJSON: String
     @State private var windowWidth: CGFloat = 1280
     @State private var startupLibraryGeneration: UUID?
     private let restoresRecentLibrary: Bool
     private var observeBounds: (([String: CGRect]) -> Void)?
     private enum ImportNextStep { case createLibrary, openLibrary, ordinaryApp }
-    private enum LibraryAction { case importPlaylist, createLibrary, openLibrary, importJSON, exportJSON, closeLibrary, account }
+    private enum LibraryAction { case importPlaylist, updateAll, createLibrary, openLibrary, importJSON, exportJSON, closeLibrary, account, preferences }
     private struct HomeEntry { let playlist: LibraryPlaylist; let count: Int; let firstVideoID: String }
 
     init(library: NativeLibraryModel? = nil, preferences: UserDefaults? = nil, session: NativeListeningSession? = nil,
@@ -350,15 +371,61 @@ struct NativeLibraryView: View {
         _showArtwork = AppStorage(wrappedValue: true, "native.showArtwork", store: store)
         _focus = AppStorage(wrappedValue: false, "native.focus", store: store)
         _zoom = AppStorage(wrappedValue: 1, "native.interfaceZoom", store: store)
+        _playlistLayout = AppStorage(wrappedValue: NativePlaylistLayoutMode.cards.rawValue, "native.playlistLayout", store: store)
+        _ageFiltersJSON = AppStorage(wrappedValue: "{}", "native.playlistAgeFilters", store: store)
     }
 
     private var playlist: LibraryPlaylist? { library.snapshot.playlists.first { $0.id == selected } }
     private var occurrences: [LibraryOccurrence] { library.snapshot.occurrences.filter { $0.playlistId == selected }.sorted { $0.position < $1.position } }
+    private var selectedPlaylistLayout: NativePlaylistLayoutMode { NativePlaylistLayoutMode(rawValue: playlistLayout) ?? .cards }
+    private var selectedAgeFilter: Int? { ageFilter(for: selected) }
+    private var filteredOccurrences: [LibraryOccurrence] {
+        LibraryQueueBuilder.filteredOccurrences(snapshot: library.snapshot, playlistId: selected,
+                                                excludeWatched: excludeWatched, maxAgeYears: selectedAgeFilter)
+            .sorted { $0.position < $1.position }
+    }
+    private var hasActiveFilter: Bool { selectedAgeFilter != nil || excludeWatched }
     private var showsHome: Bool { playlist == nil || showingHome }
     private var zoomBinding: Binding<Double>? {
-        showingAccount || showingImport || showingShortcuts || library.pendingImport != nil ? nil : $zoom
+        showingAccount || showingImport || showingPreferences || showingShortcuts || library.pendingImport != nil || playlistToRemove != nil ? nil : $zoom
     }
     private func sheetWidth(_ maximum: CGFloat) -> CGFloat { min(maximum, max(320, windowWidth - 32)) }
+
+    private func decodedAgeFilters() -> [String: Int] {
+        guard let data = ageFiltersJSON.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: Int].self, from: data) else { return [:] }
+        return decoded
+    }
+
+    private func ageFilter(for id: PlaylistID?) -> Int? {
+        guard let id, let years = decodedAgeFilters()[id.rawValue], years > 0 else { return nil }
+        return years
+    }
+
+    private func setAgeFilter(_ years: Int?, for id: PlaylistID?) {
+        guard let id else { return }
+        var map = decodedAgeFilters()
+        if let years, years > 0 { map[id.rawValue] = years }
+        else { map.removeValue(forKey: id.rawValue) }
+        if let data = try? JSONEncoder().encode(map), let encoded = String(data: data, encoding: .utf8) {
+            ageFiltersJSON = encoded
+        }
+    }
+
+    private func filterBadgeText(for id: PlaylistID?, includeWatched: Bool = true) -> String? {
+        let years = ageFilter(for: id)
+        let watched = includeWatched && excludeWatched
+        switch (watched, years) {
+        case (true, let y?): return "Unwatched · < \(y)y"
+        case (false, let y?): return "< \(y)y"
+        case (true, nil): return "Unwatched"
+        case (false, nil): return nil
+        }
+    }
+
+    private func ageFilterBinding(for id: PlaylistID) -> Binding<Int?> {
+        Binding(get: { ageFilter(for: id) }, set: { setAgeFilter($0, for: id) })
+    }
 
     var body: some View {
         let libraryGeneration = library.generation
@@ -400,11 +467,30 @@ struct NativeLibraryView: View {
         .focusedSceneValue(\.nativeInterfaceZoom, zoomBinding)
         .sheet(isPresented: $showingAccount) { NativeAccountView(account: account, localPlaylist: playlist, demo: library.isDemo || NativeUIEnvironment.isFixture, width: sheetWidth(650)) }
         .sheet(isPresented: $showingImport, onDismiss: continuePlaylistImport) { playlistImport }
+        .sheet(isPresented: $showingPreferences, onDismiss: continueAfterPreferences) {
+            NativePreferencesView(playlistLayout: $playlistLayout, mode: $mode, excludeWatched: $excludeWatched,
+                                  showArtwork: $showArtwork, focus: $focus, zoom: $zoom,
+                                  width: sheetWidth(460)) {
+                openShortcutsAfterPreferences = true
+            }
+        }
         .sheet(isPresented: $showingShortcuts) { shortcuts }
         .sheet(isPresented: Binding(get: { library.pendingImport != nil }, set: { if !$0 { library.pendingImport = nil } })) { transferPreview }
+        .confirmationDialog("Remove “\(playlistToRemove?.title ?? "playlist")”?",
+                            isPresented: Binding(get: { playlistToRemove != nil }, set: { if !$0 { playlistToRemove = nil } }),
+                            titleVisibility: .visible) {
+            Button("Remove from library", role: .destructive) {
+                if let target = playlistToRemove { confirmRemovePlaylist(target) }
+                playlistToRemove = nil
+            }
+            Button("Cancel", role: .cancel) { playlistToRemove = nil }
+        } message: {
+            Text("This removes the playlist and its local listening history from this Mac. The YouTube playlist itself is not changed.")
+        }
         // A different (or closed) library invalidates the session and the page.
-        .onChange(of: libraryGeneration) { stopPlayback(); selectPage(nil); showingHome = false; stage = false }
-        .onChange(of: excludeWatched) { queuePreparation.cancel() }
+        .onChange(of: libraryGeneration) { stopPlayback(); selectPage(nil); showingHome = false; stage = false; playlistToRemove = nil }
+        .onChange(of: excludeWatched) { queuePreparation.cancelIfMismatch(excludeWatched: excludeWatched, maxAgeYears: selectedAgeFilter) }
+        .onChange(of: ageFiltersJSON) { queuePreparation.cancelIfMismatch(excludeWatched: excludeWatched, maxAgeYears: selectedAgeFilter) }
         .onExitCommand { if stage { stage = false } }
         .onDisappear { stopPlayback() }
         .onAppear {
@@ -433,7 +519,7 @@ struct NativeLibraryView: View {
     }
 
     private func navigationBar(_ metrics: NativePlayerLayout) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Button(action: goHome) {
                 HStack(spacing: 8) {
                     Image(systemName: "shuffle").font(.system(size: 15, weight: .semibold)).frame(width: 30, height: 30)
@@ -442,24 +528,75 @@ struct NativeLibraryView: View {
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help("Your playlists").accessibilityLabel("TubeShuffle, your playlists")
             Spacer(minLength: 8)
-            if library.busy { ProgressView().controlSize(.small) }
-            Button(action: goHome) {
-                Label("Playlists", systemImage: "square.grid.2x2").frame(minHeight: 36).contentShape(Rectangle())
-            }.buttonStyle(.plain).font(.system(size: 13, weight: showsHome ? .semibold : .medium))
-                .foregroundStyle(showsHome ? Color.white : Color.white.opacity(0.80))
-                .accessibilityIdentifier("library.playlists").help("Your saved playlists")
-            Menu { libraryActions } label: { Label("Library", systemImage: "folder").frame(minHeight: 36) }
-                .menuStyle(.borderlessButton).fixedSize().font(.system(size: 13, weight: .medium))
-                .accessibilityIdentifier("library.menu").help("Import, library files and account")
+            if let job = library.refreshJob, job.isRunning, !showsHome {
+                NativeHoverActionButton(
+                    symbol: "arrow.triangle.2.circlepath",
+                    label: "Updating playlists",
+                    helpText: job.summaryLine,
+                    badge: "\(job.completedCount)/\(job.totalCount)",
+                    active: true,
+                    spinning: true,
+                    compact: true,
+                    action: goHome
+                )
+            } else if library.busy {
+                ProgressView().controlSize(.small)
+            }
+            if !showsHome {
+                NativeHoverActionButton(
+                    symbol: "square.grid.2x2",
+                    label: "Playlists",
+                    helpText: "Back to your playlists",
+                    compact: true,
+                    action: goHome
+                ).accessibilityIdentifier("library.playlists")
+            }
+            if library.isOpen && !library.isDemo {
+                NativeHoverActionButton(
+                    symbol: "plus",
+                    label: "Import",
+                    helpText: "Import YouTube playlist (⌘L)",
+                    compact: true,
+                    action: presentPlaylistImport
+                ).disabled(library.busy || library.isRefreshJobRunning)
+            }
+            NativeHoverActionButton(
+                symbol: "slider.horizontal.3",
+                label: "Preferences",
+                helpText: "Preferences (⌘,)",
+                compact: true
+            ) { showingPreferences = true }
+                .accessibilityIdentifier("library.preferences")
+            Menu { libraryActions } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "folder").font(.system(size: 12, weight: .semibold))
+                    if !metrics.narrow {
+                        Text("Library").font(.system(size: 12, weight: .medium))
+                    }
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).opacity(0.65)
+                }
+                .padding(.horizontal, 10).frame(height: 30)
+                .background(Color.white.opacity(0.065), in: Capsule())
+                .overlay(Capsule().strokeBorder(NativeUIStyle.border))
+            }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityIdentifier("library.menu").help("Library files, sync and account")
                 .nativeBounds("libraryAction")
-        }.foregroundStyle(.white.opacity(0.80)).padding(.horizontal, metrics.narrow ? 12 : 28).frame(height: metrics.navigationHeight)
+        }.foregroundStyle(.white.opacity(0.86)).padding(.horizontal, metrics.narrow ? 12 : 28).frame(height: metrics.navigationHeight)
             .background(.black.opacity(0.45)).overlay(alignment: .bottom) { Rectangle().fill(.white.opacity(0.07)).frame(height: 1) }
             .nativeBounds("navigation")
     }
 
     @ViewBuilder private var libraryActions: some View {
         Group {
-            Button("Import YouTube playlist…", action: presentPlaylistImport).keyboardShortcut("l", modifiers: .command)
+            Button("Import YouTube playlist…", action: presentPlaylistImport)
+                .disabled(library.isRefreshJobRunning)
+                .keyboardShortcut("l", modifiers: .command)
+            Button(library.isRefreshJobRunning ? "Updating all playlists…" : "Update all playlists") {
+                performLibraryAction(.updateAll)
+            }
+                .disabled(!library.isOpen || library.isDemo || library.snapshot.playlists.isEmpty || library.isRefreshJobRunning)
+                .keyboardShortcut("r", modifiers: [.command, .shift])
             Divider()
             Button("New library…") { performLibraryAction(.createLibrary) }.keyboardShortcut("n", modifiers: .command)
             Button("Open library…") { performLibraryAction(.openLibrary) }.keyboardShortcut("o", modifiers: .command)
@@ -468,6 +605,7 @@ struct NativeLibraryView: View {
             Button("Export library…") { performLibraryAction(.exportJSON) }.disabled(!library.isOpen).keyboardShortcut("e", modifiers: [.command, .shift])
             if library.isOpen { Button("Close library") { performLibraryAction(.closeLibrary) } }
             Divider()
+            Button("Preferences…") { showingPreferences = true }.keyboardShortcut(",", modifiers: .command)
             Button("Shortcuts & media keys") { showingShortcuts = true }
             Button("Account…") { performLibraryAction(.account) }.disabled(NativeUIEnvironment.isFixture)
         }.disabled(library.busy)
@@ -486,7 +624,15 @@ struct NativeLibraryView: View {
                 }
                 if library.isOpen {
                     libraryHeader(metrics)
-                    playlistGrid
+                    if let job = library.refreshJob {
+                        NativeRefreshJobBanner(
+                            job: job,
+                            cancel: { library.cancelRefreshAllJob() },
+                            rerun: { startUpdateAllJob() },
+                            dismiss: { library.dismissRefreshAllJob() }
+                        )
+                    }
+                    playlistCollection
                 } else { welcome }
                 footer
             }
@@ -511,30 +657,67 @@ struct NativeLibraryView: View {
                 Text("\(playlist.title) · Track \(index + 1) of \(count)").font(.system(size: 11))
                     .foregroundStyle(NativeUIStyle.secondary).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            Button("Resume queue", action: resumeQueue).buttonStyle(NativeActionStyle())
+            NativeHoverActionButton(symbol: "play.fill", label: "Resume", helpText: "Resume saved queue", prominent: true, compact: true, action: resumeQueue)
         }.padding(12).modifier(NativeCard(radius: 18)).nativeBounds("resume")
     }
 
     private func libraryHeader(_ metrics: NativePlayerLayout) -> some View {
-        let layout = metrics.narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: 14)) : AnyLayout(HStackLayout(alignment: .center, spacing: 16))
+        let layout = metrics.narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) : AnyLayout(HStackLayout(alignment: .center, spacing: 16))
+        let runningJob = library.refreshJob?.isRunning == true ? library.refreshJob : nil
         return layout {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("YOUR LIBRARY").font(.system(size: 11, weight: .semibold)).tracking(2.5).foregroundStyle(.white.opacity(0.42))
-                Text("My Playlists").font(.system(size: metrics.narrow ? 28 : 34, weight: .heavy)).tracking(-1)
-                Text(librarySubtitle).font(.system(size: 13)).foregroundStyle(NativeUIStyle.secondary).lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("My Playlists").font(.system(size: metrics.narrow ? 24 : 28, weight: .bold)).tracking(-0.7)
+                Text(librarySubtitle).font(.system(size: 12)).foregroundStyle(NativeUIStyle.secondary).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            if !library.isDemo {
-                Button(action: presentPlaylistImport) { Label("Import playlist", systemImage: "plus") }
-                    .buttonStyle(NativeActionStyle(prominent: true)).disabled(library.busy)
-                    .accessibilityIdentifier("library.importYouTube").help("Add a public YouTube playlist (⌘L)")
+            HStack(spacing: 8) {
+                HStack(spacing: 2) {
+                    ForEach(NativePlaylistLayoutMode.allCases, id: \.rawValue) { option in
+                        NativeSegmentedOptionButton(
+                            symbol: option.symbol,
+                            label: option.title,
+                            selected: selectedPlaylistLayout == option,
+                            iconOnly: true,
+                            compact: true
+                        ) { playlistLayout = option.rawValue }
+                    }
+                }
+                .padding(3)
+                .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(NativeUIStyle.border))
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Playlist display mode")
+
+                if !library.isDemo {
+                    NativeHoverActionButton(
+                        symbol: "arrow.triangle.2.circlepath",
+                        label: runningJob != nil ? "Updating…" : "Update all",
+                        helpText: "Run a background job to update every playlist from YouTube (⌘⇧R)",
+                        badge: runningJob.map { "\($0.completedCount)/\($0.totalCount)" },
+                        active: runningJob != nil,
+                        spinning: runningJob != nil,
+                        action: startUpdateAllJob
+                    )
+                    .disabled(library.busy || library.snapshot.playlists.isEmpty || library.isRefreshJobRunning)
+                    .accessibilityIdentifier("library.updateAll")
+
+                    NativeHoverActionButton(
+                        symbol: "plus",
+                        label: "Import playlist",
+                        helpText: "Add a public YouTube playlist (⌘L)",
+                        prominent: true,
+                        action: presentPlaylistImport
+                    )
+                    .disabled(library.busy || library.isRefreshJobRunning)
+                    .accessibilityIdentifier("library.importYouTube")
+                }
             }
-        }.padding(22).modifier(NativeCard()).nativeBounds("libraryHeader")
+        }.padding(18).modifier(NativeCard(radius: 22)).nativeBounds("libraryHeader")
     }
 
     private var librarySubtitle: String {
         if library.isDemo { return "Demo · sample videos · changes stay in memory" }
         let count = library.snapshot.playlists.count
-        return "\(count) playlist\(count == 1 ? "" : "s") ready to shuffle · \(library.location)"
+        return "\(count) playlist\(count == 1 ? "" : "s") · \(library.location)"
     }
 
     private var homeEntries: [HomeEntry] {
@@ -550,7 +733,7 @@ struct NativeLibraryView: View {
             .map { HomeEntry(playlist: $0, count: counts[$0.id] ?? 0, firstVideoID: first[$0.id]?.video ?? "") }
     }
 
-    @ViewBuilder private var playlistGrid: some View {
+    @ViewBuilder private var playlistCollection: some View {
         let entries = homeEntries
         if entries.isEmpty {
             VStack(spacing: 12) {
@@ -559,19 +742,49 @@ struct NativeLibraryView: View {
                 Text("Import a public YouTube playlist to start listening.").font(.callout).foregroundStyle(NativeUIStyle.secondary)
                 if !library.isDemo {
                     Button("Import your first playlist", action: presentPlaylistImport)
-                        .buttonStyle(NativeActionStyle(prominent: true)).disabled(library.busy)
+                        .buttonStyle(NativeActionStyle(prominent: true)).disabled(library.busy || library.isRefreshJobRunning)
                 }
             }.frame(maxWidth: .infinity).padding(.vertical, 48).modifier(NativeCard())
+        } else if selectedPlaylistLayout == .list {
+            VStack(spacing: 2) {
+                ForEach(Array(entries.enumerated()), id: \.element.playlist.id) { offset, entry in
+                    if offset > 0 {
+                        Rectangle().fill(NativeUIStyle.border).frame(height: 1).padding(.horizontal, 12)
+                    }
+                    NativePlaylistRow(
+                        playlist: entry.playlist, count: entry.count, firstVideoID: entry.firstVideoID,
+                        showArtwork: showArtwork, demo: library.isDemo,
+                        session: listening?.playlist.id == entry.playlist.id ? listening?.coordinator : nil,
+                        refreshing: library.refreshing == entry.playlist.id,
+                        canRefresh: !library.isDemo && !library.busy && !library.isRefreshJobRunning,
+                        canRemove: !library.busy,
+                        inOrder: playsInOrder,
+                        filterBadge: filterBadgeText(for: entry.playlist.id, includeWatched: false),
+                        open: { openPlaylist(entry.playlist.id) },
+                        refresh: { refreshPlaylist(entry.playlist.id) },
+                        remove: { playlistToRemove = entry.playlist }
+                    )
+                }
+            }
+            .padding(8)
+            .modifier(NativeCard(radius: 20))
+            .nativeBounds("playlistList")
         } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 16)], alignment: .leading, spacing: 16) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 16)], alignment: .leading, spacing: 16) {
                 ForEach(entries, id: \.playlist.id) { entry in
-                    NativePlaylistCard(playlist: entry.playlist, count: entry.count, firstVideoID: entry.firstVideoID,
-                                       showArtwork: showArtwork, demo: library.isDemo,
-                                       session: listening?.playlist.id == entry.playlist.id ? listening?.coordinator : nil,
-                                       refreshing: library.refreshing == entry.playlist.id,
-                                       canRefresh: !library.isDemo && !library.busy, inOrder: playsInOrder,
-                                       open: { openPlaylist(entry.playlist.id) },
-                                       refresh: { refreshPlaylist(entry.playlist.id) })
+                    NativePlaylistCard(
+                        playlist: entry.playlist, count: entry.count, firstVideoID: entry.firstVideoID,
+                        showArtwork: showArtwork, demo: library.isDemo,
+                        session: listening?.playlist.id == entry.playlist.id ? listening?.coordinator : nil,
+                        refreshing: library.refreshing == entry.playlist.id,
+                        canRefresh: !library.isDemo && !library.busy && !library.isRefreshJobRunning,
+                        canRemove: !library.busy,
+                        inOrder: playsInOrder,
+                        filterBadge: filterBadgeText(for: entry.playlist.id, includeWatched: false),
+                        open: { openPlaylist(entry.playlist.id) },
+                        refresh: { refreshPlaylist(entry.playlist.id) },
+                        remove: { playlistToRemove = entry.playlist }
+                    )
                 }
             }.nativeBounds("playlistGrid")
         }
@@ -607,7 +820,7 @@ struct NativeLibraryView: View {
                     if !stage { playlistHeading(playlist, metrics: metrics, scroll: scroll) }
                     playerColumns(metrics, playlist: playlist, scroll: scroll).id("player")
                     if !stage {
-                        shufflePanel(playlist, scroll: scroll).frame(width: metrics.playerWidth).id("shuffle")
+                        shufflePanel(playlist, metrics: metrics, scroll: scroll).frame(width: metrics.playerWidth).id("shuffle")
                         suggestionsPanel
                         footer
                     }
@@ -620,45 +833,100 @@ struct NativeLibraryView: View {
     }
 
     private func playlistHeading(_ playlist: LibraryPlaylist, metrics: NativePlayerLayout, scroll: ScrollViewProxy) -> some View {
-        let layout = metrics.narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 16))
+        let layout = metrics.narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
         let refreshingThis = library.refreshing == playlist.id
+        let matching = filteredOccurrences.count
+        let filterText = filterBadgeText(for: playlist.id)
         return layout {
-            HStack(spacing: metrics.narrow ? 8 : 16) {
-                NativeIconButton(symbol: "arrow.left", label: "Back to your playlists", action: goHome)
-                VStack(alignment: .leading, spacing: metrics.compactChrome ? 4 : 5) {
-                    Text(playlist.title).font(.system(size: metrics.compactChrome ? 22 : 26, weight: .bold)).tracking(-0.6).lineLimit(1)
-                    HStack(spacing: 7) {
+            HStack(spacing: metrics.narrow ? 8 : 12) {
+                NativeHoverActionButton(symbol: "arrow.left", label: "Playlists", helpText: "Back to your playlists",
+                                        compact: metrics.compactChrome, action: goHome)
+                VStack(alignment: .leading, spacing: metrics.compactChrome ? 3 : 4) {
+                    Text(playlist.title).font(.system(size: metrics.compactChrome ? 20 : 24, weight: .bold)).tracking(-0.5).lineLimit(1)
+                    HStack(spacing: 6) {
                         Text(playlist.channelTitle ?? "Local playlist")
                         Text("·")
-                        Text("\(occurrences.count) videos")
-                        if !library.isDemo, let url = URL(string: "https://www.youtube.com/playlist?list=\(playlist.youtubeId)") {
-                            Link(destination: url) { Label("YouTube", systemImage: "arrow.up.right.square") }
-                        }
+                        Text(hasActiveFilter ? "\(matching) of \(occurrences.count) videos" : "\(occurrences.count) videos")
                     }.font(.system(size: metrics.compactChrome ? 11 : 12)).foregroundStyle(NativeUIStyle.secondary).lineLimit(1)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if !metrics.horizontal {
-                    Button { scroll.scrollTo("queue", anchor: .top) } label: { Label("Queue", systemImage: "list.bullet") }.buttonStyle(NativeActionStyle())
+                    NativeHoverActionButton(symbol: "list.bullet", label: "Queue", helpText: "Scroll to queue",
+                                            compact: metrics.compactChrome) { scroll.scrollTo("queue", anchor: .top) }
                 }
+                NativeHoverActionButton(
+                    symbol: hasActiveFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle",
+                    label: "Filter",
+                    helpText: "Filter tracks by publication date or watched status",
+                    badge: filterText,
+                    active: hasActiveFilter,
+                    compact: metrics.compactChrome
+                ) { showingFilterPopover.toggle() }
+                    .accessibilityIdentifier("playlist.filter")
+                    .popover(isPresented: $showingFilterPopover, arrowEdge: .bottom) {
+                        NativeQueueFilterPopover(
+                            maxAgeYears: ageFilterBinding(for: playlist.id),
+                            excludeWatched: $excludeWatched,
+                            totalCount: occurrences.count,
+                            matchingCount: matching,
+                            inOrder: playsInOrder
+                        ) {
+                            showingFilterPopover = false
+                            scroll.scrollTo("player", anchor: .top)
+                            startQueue(playlist)
+                        }
+                    }
                 if !library.isDemo {
-                    Button { refreshPlaylist(playlist.id) } label: {
-                        Label(refreshingThis ? "Refreshing…" : "Refresh", systemImage: "arrow.clockwise")
-                    }.buttonStyle(NativeActionStyle()).disabled(library.busy || showsHome)
+                    NativeHoverActionButton(
+                        symbol: "arrow.clockwise",
+                        label: refreshingThis ? "Refreshing…" : "Refresh",
+                        helpText: "Get tracks added to or removed from this playlist on YouTube (⌘R)",
+                        spinning: refreshingThis,
+                        compact: metrics.compactChrome
+                    ) { refreshPlaylist(playlist.id) }
+                        .disabled(library.busy || library.isRefreshJobRunning || showsHome)
                         .keyboardShortcut("r", modifiers: .command)
-                        .help("Get the tracks added to or removed from this playlist on YouTube (⌘R)")
                         .accessibilityIdentifier("playlist.refresh")
                 }
-                Button { scroll.scrollTo("player", anchor: .top); startQueue(playlist) } label: {
-                    Label(playsInOrder ? "Play in order" : "Shuffle", systemImage: queueSymbol)
-                }.buttonStyle(NativeActionStyle()).disabled(occurrences.isEmpty || queuePreparation.busy)
-                    .help(playsInOrder ? "Play this playlist again from its first track" : "Shuffle this playlist again and keep listening")
+                NativeHoverActionButton(
+                    symbol: queueSymbol,
+                    label: queuePreparation.busy ? (playsInOrder ? "Preparing…" : "Shuffling…") : (playsInOrder ? "Play in order" : "Shuffle"),
+                    helpText: playsInOrder ? "Play matching tracks in playlist order" : "Shuffle matching tracks and start listening",
+                    prominent: true,
+                    spinning: queuePreparation.busy,
+                    compact: metrics.compactChrome
+                ) { scroll.scrollTo("player", anchor: .top); startQueue(playlist) }
+                    .disabled(matching == 0 || queuePreparation.busy)
+                    .accessibilityIdentifier("playlist.shuffle")
+                Menu {
+                    if !library.isDemo, let url = URL(string: "https://www.youtube.com/playlist?list=\(playlist.youtubeId)") {
+                        Link("Open on YouTube", destination: url)
+                        Divider()
+                    }
+                    Button(role: .destructive) { playlistToRemove = playlist } label: {
+                        Label("Remove from library", systemImage: "trash")
+                    }.disabled(library.busy)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.78))
+                        .frame(width: metrics.compactChrome ? 30 : 34, height: metrics.compactChrome ? 30 : 34)
+                        .background(Color.white.opacity(0.065), in: Circle())
+                        .overlay(Circle().strokeBorder(NativeUIStyle.border))
+                }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("More playlist options")
+                    .accessibilityLabel("More actions for \(playlist.title)")
             }
         }.frame(height: metrics.headingHeight).nativeBounds("heading")
     }
 
     private func playerColumns(_ metrics: NativePlayerLayout, playlist: LibraryPlaylist, scroll: ScrollViewProxy) -> some View {
         let layout = metrics.horizontal ? AnyLayout(HStackLayout(alignment: .top, spacing: 20)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 20))
+        let idleItems = filteredOccurrences
+        let activeFilter = filterBadgeText(for: playlist.id)
+        let clearAction: (() -> Void)? = hasActiveFilter ? { clearFilters(for: playlist) } : nil
         return layout {
             Group {
                 if let listening {
@@ -667,21 +935,27 @@ struct NativeLibraryView: View {
                         covered: showsHome)
                         .id(listening.id)
                 } else {
-                    NativeIdleDeck(item: occurrences.first, count: occurrences.count, showArtwork: $showArtwork, focus: $focus,
+                    NativeIdleDeck(item: idleItems.first, count: idleItems.count, showArtwork: $showArtwork, focus: $focus,
                         stage: $stage, metrics: metrics, demo: library.isDemo) {
-                            beginSession(items: occurrences, playlist: playlist, index: 0, autoplay: true, inOrder: true)
+                            beginSession(items: idleItems, playlist: playlist, index: 0, autoplay: true, inOrder: true,
+                                         maxAgeYears: selectedAgeFilter, excludeWatched: excludeWatched)
                         }
                 }
             }.frame(width: metrics.playerWidth).nativeBounds("deck")
             if !stage {
                 Group {
                     if let listening {
-                        NativeLiveQueue(coordinator: listening.coordinator, session: listening, showArtwork: showArtwork, demo: library.isDemo, height: metrics.horizontal ? metrics.deckHeight : 420, revealPlayer: { scroll.scrollTo("player", anchor: .top) })
+                        NativeLiveQueue(coordinator: listening.coordinator, session: listening, showArtwork: showArtwork, demo: library.isDemo,
+                                        height: metrics.horizontal ? metrics.deckHeight : 420,
+                                        filterLabel: activeFilter, clearFilter: clearAction,
+                                        revealPlayer: { scroll.scrollTo("player", anchor: .top) })
                     } else {
-                        NativeQueueCard(items: occurrences, currentIndex: nil, showArtwork: showArtwork, demo: library.isDemo,
-                            height: metrics.horizontal ? metrics.deckHeight : 420, canSelect: !library.busy) { index in
+                        NativeQueueCard(items: idleItems, currentIndex: nil, showArtwork: showArtwork, demo: library.isDemo,
+                            height: metrics.horizontal ? metrics.deckHeight : 420, canSelect: !library.busy,
+                            filterLabel: activeFilter, clearFilter: clearAction) { index in
                                 scroll.scrollTo("player", anchor: .top)
-                                beginSession(items: occurrences, playlist: playlist, index: index, autoplay: true, inOrder: true)
+                                beginSession(items: idleItems, playlist: playlist, index: index, autoplay: true, inOrder: true,
+                                             maxAgeYears: selectedAgeFilter, excludeWatched: excludeWatched)
                             }
                     }
                 }.frame(width: metrics.queueWidth).id("queue")
@@ -689,74 +963,123 @@ struct NativeLibraryView: View {
         }.frame(width: metrics.contentWidth, alignment: .leading)
     }
 
-    private func shufflePanel(_ playlist: LibraryPlaylist, scroll: ScrollViewProxy) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Shape your queue").font(.system(size: 13, weight: .semibold))
+    private func shufflePanel(_ playlist: LibraryPlaylist, metrics: NativePlayerLayout, scroll: ScrollViewProxy) -> some View {
+        let activeAge = ageFilter(for: playlist.id)
+        let matching = filteredOccurrences.count
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Queue & Filter").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if hasActiveFilter {
+                    Text("\(matching) of \(occurrences.count) matching")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(NativeUIStyle.secondary)
+                }
+            }
             HStack(spacing: 4) {
-                shuffleChoice("Normal", subtitle: "Every track, a surprise", value: 0, playlist: playlist, scroll: scroll)
-                shuffleChoice("Smart", subtitle: "A smoother energy flow", value: 1, playlist: playlist, scroll: scroll)
-                shuffleChoice("In order", subtitle: "The playlist as it is", value: Self.inOrderMode, playlist: playlist, scroll: scroll)
-            }.fixedSize(horizontal: false, vertical: true) // Choices share the height of the tallest one.
+                shuffleChoice("Normal", subtitle: "True random", symbol: "shuffle", value: 0, playlist: playlist, scroll: scroll)
+                shuffleChoice("Smart", subtitle: "Smoother flow", symbol: "sparkles", value: 1, playlist: playlist, scroll: scroll)
+                shuffleChoice("In order", subtitle: "Playlist order", symbol: "list.number", value: Self.inOrderMode, playlist: playlist, scroll: scroll)
+            }.fixedSize(horizontal: false, vertical: true)
                 .padding(4).background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 14))
                 .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(NativeUIStyle.border))
                 .nativeBounds("queueModes")
-            Button { scroll.scrollTo("player", anchor: .top); startQueue(playlist) } label: {
-                Label(shuffleButtonTitle, systemImage: queueSymbol).frame(maxWidth: .infinity)
-            }.buttonStyle(NativeActionStyle(prominent: true)).disabled(occurrences.isEmpty || queuePreparation.busy)
             Rectangle().fill(NativeUIStyle.border).frame(height: 1)
-            HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Skip watched").font(.system(size: 13, weight: .medium))
-                    Text("Leave completed tracks out of your next queue.").font(.system(size: 11)).foregroundStyle(NativeUIStyle.secondary)
+            let filterLayout = metrics.narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10)) : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+            filterLayout {
+                HStack(spacing: 6) {
+                    Image(systemName: "calendar").font(.system(size: 11)).foregroundStyle(NativeUIStyle.secondary)
+                    quickAgeChip("All", years: nil, active: activeAge, playlist: playlist, scroll: scroll)
+                    ForEach(NativeQueueFilterPopover.agePresets, id: \.self) { years in
+                        quickAgeChip("< \(years)y", years: years, active: activeAge, playlist: playlist, scroll: scroll)
+                    }
+                    if let activeAge, !NativeQueueFilterPopover.agePresets.contains(activeAge) {
+                        quickAgeChip("< \(activeAge)y", years: activeAge, active: activeAge, playlist: playlist, scroll: scroll)
+                    }
                 }
-                Spacer(minLength: 12)
-                Toggle("", isOn: $excludeWatched).toggleStyle(NativeSwitch()).accessibilityLabel("Skip watched")
+                if !metrics.narrow { Spacer(minLength: 8) }
+                HStack(spacing: 8) {
+                    Text("Skip watched").font(.system(size: 12, weight: .medium)).foregroundStyle(NativeUIStyle.secondary)
+                    Toggle("", isOn: $excludeWatched).toggleStyle(NativeSwitch()).accessibilityLabel("Skip watched")
+                }
             }
-            Button { showingShortcuts = true } label: { Label("Shortcuts & media keys", systemImage: "keyboard").frame(maxWidth: .infinity) }
-                .buttonStyle(NativeActionStyle())
         }.padding(16).modifier(NativeCard())
+    }
+
+    private func quickAgeChip(_ title: String, years: Int?, active: Int?, playlist: LibraryPlaylist, scroll: ScrollViewProxy) -> some View {
+        let selected = active == years
+        return Button(title) {
+            setAgeFilter(years, for: playlist.id)
+            if listening?.playlist.id == playlist.id {
+                let matching = LibraryQueueBuilder.filteredOccurrences(snapshot: library.snapshot, playlistId: playlist.id,
+                                                                       excludeWatched: excludeWatched, maxAgeYears: years)
+                if matching.isEmpty {
+                    library.message = emptyFilterMessage(maxAgeYears: years, excludeWatched: excludeWatched)
+                } else {
+                    scroll.scrollTo("player", anchor: .top)
+                    startQueue(playlist, ageFilter: .set(years))
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 11, weight: selected ? .semibold : .medium))
+        .padding(.horizontal, 9).frame(height: 26)
+        .foregroundStyle(selected ? .black : .white.opacity(0.80))
+        .background(selected ? Color.white : Color.white.opacity(0.07), in: Capsule())
+        .overlay(Capsule().strokeBorder(selected ? Color.clear : NativeUIStyle.border))
+        .disabled(occurrences.isEmpty || queuePreparation.busy)
+        .help(years.map { "Only include videos published within the last \($0) year\($0 == 1 ? "" : "s")" } ?? "Include videos from any publication date")
     }
 
     // Like the website, choosing a mode shuffles again straight away; In order
     // starts again from the playlist's first track.
-    private func shuffleChoice(_ title: String, subtitle: String, value: Int, playlist: LibraryPlaylist, scroll: ScrollViewProxy) -> some View {
+    private func shuffleChoice(_ title: String, subtitle: String, symbol: String, value: Int, playlist: LibraryPlaylist, scroll: ScrollViewProxy) -> some View {
         Button {
             mode = value
             scroll.scrollTo("player", anchor: .top)
             startQueue(playlist, mode: value)
         } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(title).font(.system(size: 13, weight: .semibold))
-                Text(subtitle).font(.system(size: 11)).opacity(0.60)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                    Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                }
+                Text(subtitle).font(.system(size: 10)).opacity(0.62).lineLimit(1)
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(10)
                 .foregroundStyle(mode == value ? Color.black : Color.white)
                 .background(mode == value ? Color.white : Color.clear, in: RoundedRectangle(cornerRadius: 10))
                 .contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(occurrences.isEmpty || queuePreparation.busy)
+        }.buttonStyle(.plain).disabled(filteredOccurrences.isEmpty || queuePreparation.busy)
             .accessibilityAddTraits(mode == value ? .isSelected : [])
             .help(value == Self.inOrderMode ? "Play the playlist in its own order" : "Shuffle with \(title)")
     }
 
     private var suggestionsPanel: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("Daily Suggestions").font(.system(size: 23, weight: .bold)).tracking(-0.5)
+                Text("Daily Suggestions").font(.system(size: 18, weight: .bold)).tracking(-0.3)
                 Spacer()
                 if !library.isDemo && !NativeUIEnvironment.isFixture {
-                    Button(suggestionsBusy ? "Finding…" : "Find suggestions", action: loadSuggestions)
-                        .buttonStyle(NativeActionStyle()).disabled(suggestionsBusy || account.busy)
+                    NativeHoverActionButton(
+                        symbol: "sparkles",
+                        label: suggestionsBusy ? "Finding…" : "Find suggestions",
+                        helpText: "Find daily video suggestions based on this playlist",
+                        spinning: suggestionsBusy,
+                        compact: true,
+                        action: loadSuggestions
+                    ).disabled(suggestionsBusy || account.busy)
                 }
             }
             if suggestions.isEmpty {
                 HStack(alignment: .center, spacing: 12) {
                     Image(systemName: "sparkles").foregroundStyle(Color.yellow.opacity(0.8))
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("A little inspiration for your next listen").font(.system(size: 13, weight: .medium))
                         Text(suggestionsMessage ?? (library.isDemo || NativeUIEnvironment.isFixture ? "Suggestions are off in the demo. Your sample queue is ready to explore." : "Uses a few track titles and artists to search YouTube."))
                             .font(.system(size: 12)).foregroundStyle(NativeUIStyle.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 0)
-                }.padding(16).background(Color.yellow.opacity(0.065), in: RoundedRectangle(cornerRadius: 15))
+                }.padding(14).background(Color.yellow.opacity(0.065), in: RoundedRectangle(cornerRadius: 15))
                     .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(Color.yellow.opacity(0.10)))
             } else {
                 // Play next adds to the queue of this playlist, once it is playing.
@@ -778,7 +1101,7 @@ struct NativeLibraryView: View {
                 Text("Play next adds a suggestion to the queue that is playing, after the current track. Suggestions are not added to this playlist, its history or export.")
                     .font(.caption).foregroundStyle(NativeUIStyle.secondary).fixedSize(horizontal: false, vertical: true)
             }
-        }.padding(22).modifier(NativeCard()).nativeBounds("suggestions")
+        }.padding(20).modifier(NativeCard()).nativeBounds("suggestions")
     }
 
     // MARK: Sheets and messages
@@ -786,7 +1109,7 @@ struct NativeLibraryView: View {
     private var shortcuts: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Shortcuts & media keys").font(.title2.bold())
-            ForEach([("Play / pause", "⌘⌥P"), ("Previous / next", "⌘⌥← / →"), ("Refresh playlist", "⌘R"), ("Zoom in / out", "⌘+ / ⌘−"), ("Actual size", "⌘0"), ("Leave Stage", "Esc"), ("Import YouTube playlist", "⌘L"), ("New / open library", "⌘N / ⌘O"), ("Import / export JSON", "⌘⇧I / ⌘⇧E")], id: \.0) { label, keys in
+            ForEach([("Play / pause", "⌘⌥P"), ("Previous / next", "⌘⌥← / →"), ("Refresh playlist", "⌘R"), ("Update all playlists", "⌘⇧R"), ("Preferences", "⌘,"), ("Zoom in / out", "⌘+ / ⌘−"), ("Actual size", "⌘0"), ("Leave Stage", "Esc"), ("Import YouTube playlist", "⌘L"), ("New / open library", "⌘N / ⌘O"), ("Import / export JSON", "⌘⇧I / ⌘⇧E")], id: \.0) { label, keys in
                 HStack { Text(label); Spacer(); Text(keys).foregroundStyle(NativeUIStyle.secondary).monospaced() }
             }
             Text("System media keys use the same player controls. Playback must be ready first.").font(.caption).foregroundStyle(NativeUIStyle.secondary)
@@ -812,7 +1135,7 @@ struct NativeLibraryView: View {
         guard library.message != nil else { return }
         try? await Task.sleep(nanoseconds: 10_000_000_000)
         // A sheet may still be showing this message; it goes once the sheet closes.
-        while !Task.isCancelled, showingImport || showingAccount || library.pendingImport != nil {
+        while !Task.isCancelled, showingImport || showingAccount || showingPreferences || library.pendingImport != nil {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
         guard !Task.isCancelled else { return }
@@ -839,14 +1162,24 @@ struct NativeLibraryView: View {
     private func performLibraryAction(_ action: LibraryAction) {
         guard !library.busy else { return }
         switch action {
-        case .importPlaylist: library.message = nil; showingImport = true
+        case .importPlaylist:
+            guard !library.isRefreshJobRunning else { return }
+            library.message = nil; showingImport = true
+        case .updateAll: startUpdateAllJob()
         case .createLibrary: Task { await library.createLibrary() }
         case .openLibrary: Task { await library.openLibrary() }
         case .importJSON: library.previewImport()
         case .exportJSON: library.exportLibrary()
         case .closeLibrary: stopPlayback(); library.closeAndForgetLibrary()
         case .account: showingAccount = true
+        case .preferences: showingPreferences = true
         }
+    }
+
+    private func continueAfterPreferences() {
+        guard openShortcutsAfterPreferences else { return }
+        openShortcutsAfterPreferences = false
+        DispatchQueue.main.async { showingShortcuts = true }
     }
 
     private func leaveImport(for step: ImportNextStep) {
@@ -929,10 +1262,38 @@ struct NativeLibraryView: View {
     }
 
     private func refreshPlaylist(_ id: PlaylistID) {
-        guard !library.busy, !library.isDemo else { return }
+        guard !library.busy, !library.isRefreshJobRunning, !library.isDemo else { return }
         let source = NativeImportPlaylistSource(account: account)
         Task {
             if let outcome = await library.refreshPlaylist(id, account: source) { updateListeningQueue(outcome) }
+        }
+    }
+
+    private func startUpdateAllJob() {
+        guard library.isOpen, !library.isDemo, !library.busy, !library.isRefreshJobRunning, !library.snapshot.playlists.isEmpty else { return }
+        let source = NativeImportPlaylistSource(account: account)
+        library.startRefreshAllJob(account: source, didRefresh: updateListeningQueue)
+    }
+
+    private func confirmRemovePlaylist(_ target: LibraryPlaylist) {
+        if listening?.playlist.id == target.id { stopPlayback() }
+        guard library.removePlaylist(target.id) else { return }
+        setAgeFilter(nil, for: target.id)
+        if selected == target.id {
+            stage = false
+            showingFilterPopover = false
+            selectPage(nil)
+            showingHome = true
+        }
+    }
+
+    private enum AgeFilterOverride { case inherit, set(Int?) }
+
+    private func clearFilters(for playlist: LibraryPlaylist) {
+        setAgeFilter(nil, for: playlist.id)
+        excludeWatched = false
+        if listening?.playlist.id == playlist.id {
+            startQueue(playlist, ageFilter: .set(nil), excludeWatchedOverride: false)
         }
     }
 
@@ -962,20 +1323,31 @@ struct NativeLibraryView: View {
             beginSession(items: items, playlist: playlist, index: saved.index, autoplay: false)
         } catch { library.message = "The saved queue no longer matches this library. No occurrence identities were inferred." }
     }
-    private func startQueue(_ playlist: LibraryPlaylist, mode requested: Int? = nil) {
+    private func startQueue(_ playlist: LibraryPlaylist, mode requested: Int? = nil,
+                            ageFilter requestedAgeOverride: AgeFilterOverride = .inherit,
+                            excludeWatchedOverride: Bool? = nil) {
         let epoch = library.generation, selectedID = selected
-        let requestedMode = requested ?? mode, requestedExclusion = excludeWatched, sessionID = listening?.id
+        let requestedMode = requested ?? mode
+        let requestedExclusion = excludeWatchedOverride ?? excludeWatched
+        let requestedAge: Int?
+        switch requestedAgeOverride {
+        case .inherit: requestedAge = ageFilter(for: playlist.id)
+        case .set(let years): requestedAge = years
+        }
+        let sessionID = listening?.id
         Task {
             guard epoch == library.generation, selected == selectedID, listening?.id == sessionID else { return }
             while let current = library.snapshot.playlists.first(where: { $0.id == playlist.id }) {
                 let items = await queuePreparation.prepare(snapshot: library.snapshot, playlist: current.id,
-                    mode: Self.queueMode(requestedMode), excludeWatched: requestedExclusion)
+                    mode: Self.queueMode(requestedMode), excludeWatched: requestedExclusion, maxAgeYears: requestedAge)
                 // A newer shuffle supersedes this one inside the preparation itself.
                 guard let items, epoch == library.generation, selected == selectedID, listening?.id == sessionID,
-                      excludeWatched == requestedExclusion else { return }
+                      excludeWatched == requestedExclusion, ageFilter(for: current.id) == requestedAge else { return }
                 // A refresh can finish while the queue is being prepared.
                 guard library.snapshot.playlists.contains(current) else { continue }
-                beginSession(items: items, playlist: current, index: 0, autoplay: true, inOrder: requestedMode == Self.inOrderMode)
+                beginSession(items: items, playlist: current, index: 0, autoplay: true,
+                             inOrder: requestedMode == Self.inOrderMode,
+                             maxAgeYears: requestedAge, excludeWatched: requestedExclusion)
                 return
             }
         }
@@ -991,13 +1363,21 @@ struct NativeLibraryView: View {
     }
     private var playsInOrder: Bool { mode == Self.inOrderMode }
     private var queueSymbol: String { playsInOrder ? "list.number" : "shuffle" }
-    private var shuffleButtonTitle: String {
-        if queuePreparation.busy { return playsInOrder ? "Preparing…" : "Shuffling…" }
-        if playsInOrder { return listening == nil ? "Play in order" : "Play from the start" }
-        return listening == nil ? "Shuffle & listen" : "Reshuffle queue"
+    private func emptyFilterMessage(maxAgeYears: Int?, excludeWatched: Bool) -> String {
+        if let years = maxAgeYears, excludeWatched {
+            return "No unwatched videos from the last \(years) year\(years == 1 ? "" : "s"). Try relaxing the filter or refreshing the playlist."
+        }
+        if let years = maxAgeYears {
+            return "No videos published in the last \(years) year\(years == 1 ? "" : "s"). Try a wider age range or refreshing the playlist."
+        }
+        return "No tracks match this filter. Try turning Skip watched off."
     }
-    private func beginSession(items: [LibraryOccurrence], playlist: LibraryPlaylist, index: Int, autoplay: Bool, inOrder: Bool = false) {
-        guard !items.isEmpty else { library.message = "No tracks match this filter. Try turning Skip watched off."; return }
+    private func beginSession(items: [LibraryOccurrence], playlist: LibraryPlaylist, index: Int, autoplay: Bool,
+                              inOrder: Bool = false, maxAgeYears: Int? = nil, excludeWatched: Bool = false) {
+        guard !items.isEmpty else {
+            library.message = emptyFilterMessage(maxAgeYears: maxAgeYears, excludeWatched: excludeWatched)
+            return
+        }
         guard items.allSatisfy({ $0.youtubeId.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil }) else {
             library.message = "This queue contains an ID that cannot be played. No occurrences were silently skipped."; return
         }
@@ -1005,7 +1385,7 @@ struct NativeLibraryView: View {
         let volume = listening?.coordinator.volume ?? 1
         stopPlayback()
         listening = NativeListeningSession(items: items, playlist: playlist, library: library, index: index, autoplay: autoplay,
-                                           volume: volume, inOrder: inOrder)
+                                           volume: volume, inOrder: inOrder, maxAgeYears: maxAgeYears, excludeWatched: excludeWatched)
     }
 
     private func loadSuggestions() {

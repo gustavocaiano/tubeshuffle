@@ -141,6 +141,127 @@ struct LibrarySnapshot: Equatable {
             .map(\.videoId))
         return occurrences.filter { $0.playlistId == playlistId && !completed.contains($0.id) }
     }
+
+    func removingPlaylist(_ id: PlaylistID) -> LibrarySnapshot {
+        let removedOccurrences = Set(occurrences.lazy.filter { $0.playlistId == id }.map(\.id))
+        return LibrarySnapshot(
+            playlists: playlists.filter { $0.id != id },
+            occurrences: occurrences.filter { $0.playlistId != id },
+            history: history.filter { $0.playlistId != id && !removedOccurrences.contains($0.videoId) }
+        )
+    }
+}
+
+/// Pure UTC RFC3339 publication timestamp parser and formatter.
+/// Avoids per-row formatter allocations when rendering large queues or
+/// filtering playlists by video age.
+enum PublicationDate {
+    private static let utcCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }()
+
+    private static let shortMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    /// Parses canonical UTC timestamps (`YYYY-MM-DDTHH:mm:ss(.fff)?Z`) and
+    /// RFC3339 timestamps with `±HH:MM` offsets into a `Date`.
+    static func parse(_ value: String?) -> Date? {
+        guard let value else { return nil }
+        let bytes = Array(value.utf8)
+        guard bytes.count >= 20,
+              bytes[4] == 45, bytes[7] == 45, bytes[10] == 84,
+              bytes[13] == 58, bytes[16] == 58 else { return nil }
+        guard let year = decimal(bytes, 0, 4),
+              let month = decimal(bytes, 5, 2), (1...12).contains(month),
+              let day = decimal(bytes, 8, 2), (1...31).contains(day),
+              let hour = decimal(bytes, 11, 2), (0...23).contains(hour),
+              let minute = decimal(bytes, 14, 2), (0...59).contains(minute),
+              let second = decimal(bytes, 17, 2), (0...59).contains(second) else { return nil }
+
+        var index = 19
+        var nanosecond = 0
+        if index < bytes.count, bytes[index] == 46 {
+            index += 1
+            let start = index
+            var scale = 100_000_000
+            while index < bytes.count, bytes[index] >= 48, bytes[index] <= 57 {
+                if scale > 0 {
+                    nanosecond += Int(bytes[index] - 48) * scale
+                    scale /= 10
+                }
+                index += 1
+            }
+            guard index > start, index - start <= 9 else { return nil }
+        }
+
+        let offsetSeconds: Int
+        if index == bytes.count - 1, bytes[index] == 90 {
+            offsetSeconds = 0
+        } else if index + 6 == bytes.count, (bytes[index] == 43 || bytes[index] == 45), bytes[index + 3] == 58 {
+            guard let tzHours = decimal(bytes, index + 1, 2), tzHours <= 23,
+                  let tzMinutes = decimal(bytes, index + 4, 2), tzMinutes <= 59 else { return nil }
+            let isNegative = bytes[index] == 45
+            if isNegative && tzHours == 0 && tzMinutes == 0 { return nil }
+            offsetSeconds = (isNegative ? -1 : 1) * (tzHours * 3_600 + tzMinutes * 60)
+        } else {
+            return nil
+        }
+
+        var components = DateComponents()
+        components.calendar = utcCalendar
+        components.timeZone = TimeZone(secondsFromGMT: offsetSeconds)
+        components.year = year
+        components.month = month
+        components.day = day
+        components.hour = hour
+        components.minute = minute
+        components.second = second
+        components.nanosecond = nanosecond
+        guard let date = utcCalendar.date(from: components) else { return nil }
+        let checkCalendar: Calendar
+        if offsetSeconds == 0 {
+            checkCalendar = utcCalendar
+        } else {
+            var offsetCalendar = Calendar(identifier: .gregorian)
+            offsetCalendar.timeZone = TimeZone(secondsFromGMT: offsetSeconds)!
+            checkCalendar = offsetCalendar
+        }
+        let verified = checkCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        guard verified.year == year, verified.month == month, verified.day == day,
+              verified.hour == hour, verified.minute == minute, verified.second == second else { return nil }
+        return date
+    }
+
+    /// Returns true if `publishedAt` parses to a date on or after `referenceDate - maxAgeYears`.
+    static func isWithinLastYears(_ maxAgeYears: Int, publishedAt: String?, referenceDate: Date = Date()) -> Bool {
+        guard maxAgeYears > 0,
+              let date = parse(publishedAt),
+              let cutoff = utcCalendar.date(byAdding: .year, value: -maxAgeYears, to: referenceDate) else {
+            return false
+        }
+        return date >= cutoff
+    }
+
+    /// Compact UTC publication date label (e.g. "May 14, 2023") for queue rows.
+    static func shortLabel(_ value: String?) -> String? {
+        guard let date = parse(value) else { return nil }
+        let parts = utcCalendar.dateComponents([.year, .month, .day], from: date)
+        guard let year = parts.year, let month = parts.month, (1...12).contains(month), let day = parts.day else {
+            return nil
+        }
+        return "\(shortMonths[month - 1]) \(day), \(year)"
+    }
+
+    private static func decimal(_ bytes: [UInt8], _ offset: Int, _ count: Int) -> Int? {
+        var total = 0
+        for i in offset..<(offset + count) {
+            let byte = bytes[i]
+            guard byte >= 48 && byte <= 57 else { return nil }
+            total = total * 10 + Int(byte - 48)
+        }
+        return total
+    }
 }
 
 protocol LibraryRepository {
