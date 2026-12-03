@@ -70,6 +70,14 @@ Build a fresh, isolated Apple Silicon candidate from the repository root:
 python3 -B macos/scripts/prepare-local-delivery.py
 ```
 
+For quick local rebuilds after `git pull`, you can also clean previous local builds and replace `/Applications/TubeShuffle.app` directly (preserving your local library folder, preferences and Keychain items):
+
+```sh
+./macos/scripts/dev-install.sh
+# Faster rebuild without running XCTest:
+./macos/scripts/dev-install.sh --skip-tests
+```
+
 This runs the hosted suite and a Release build with pinned package versions, verifies unchanged native source hashes, signs only its new app copy ad hoc, verifies the signature/entitlements/arm64 architecture, and produces a ZIP, `SHA256SUMS`, logs and `build-info.json` in a unique ignored `build/tubeshuffle-delivery-*` directory. It does not install, overwrite an earlier candidate, deploy or notarize. It is a repeatable preparation procedure, not a claim of bit-for-bit deterministic Xcode output.
 
 Keep the extracted **TubeShuffle Local** folder together. **Open Demo.command** starts the isolated in-memory demo; **Open TubeShuffle.command** starts the ordinary empty entry screen. Requires macOS 14+ and Apple Silicon. The package is **not Developer ID signed or notarized**, and it is not an approved public release. No valid local Developer ID identity was found. Do not disable Gatekeeper globally.
