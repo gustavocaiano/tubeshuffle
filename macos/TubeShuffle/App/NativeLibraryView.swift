@@ -334,6 +334,9 @@ struct NativeLibraryView: View {
     @State private var suggestionsMessage: String?
     @State private var suggestionsBusy = false
     @State private var stage = false
+    @State private var stageWindowHovered = false
+    @State private var stageWindowFocused = false
+    @State private var stageInteracting = false
     @AppStorage private var mode: Int
     @AppStorage private var excludeWatched: Bool
     @AppStorage private var showArtwork: Bool
@@ -343,14 +346,17 @@ struct NativeLibraryView: View {
     @AppStorage private var ageFiltersJSON: String
     @State private var windowWidth: CGFloat = 1280
     @State private var startupLibraryGeneration: UUID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let restoresRecentLibrary: Bool
+    private let stageControlsVisibleForTesting: Bool?
     private var observeBounds: (([String: CGRect]) -> Void)?
     private enum ImportNextStep { case createLibrary, openLibrary, ordinaryApp }
     private enum LibraryAction { case importPlaylist, updateAll, createLibrary, openLibrary, importJSON, exportJSON, closeLibrary, account, preferences }
     private struct HomeEntry { let playlist: LibraryPlaylist; let count: Int; let firstVideoID: String }
 
     init(library: NativeLibraryModel? = nil, preferences: UserDefaults? = nil, session: NativeListeningSession? = nil,
-         stage: Bool = false, initialImportForTesting: String? = nil, suggestionsForTesting: [SuggestedVideoDTO] = [],
+         stage: Bool = false, stageControlsVisibleForTesting: Bool? = nil,
+         initialImportForTesting: String? = nil, suggestionsForTesting: [SuggestedVideoDTO] = [],
          observeBounds: (([String: CGRect]) -> Void)? = nil) {
         _showingImport = State(initialValue: initialImportForTesting != nil)
         _playlistInput = State(initialValue: initialImportForTesting ?? "")
@@ -361,6 +367,7 @@ struct NativeLibraryView: View {
         let restores = library == nil && !NativeUIEnvironment.isFixture
         let model = library ?? NativeLibraryModel(recents: restores ? NativeRecentLibrary(defaults: store) : nil)
         restoresRecentLibrary = restores
+        self.stageControlsVisibleForTesting = stageControlsVisibleForTesting
         _library = StateObject(wrappedValue: model)
         _selected = State(initialValue: session?.playlist.id ?? model.snapshot.playlists.first?.id)
         _listening = State(initialValue: session)
@@ -373,6 +380,11 @@ struct NativeLibraryView: View {
         _zoom = AppStorage(wrappedValue: 1, "native.interfaceZoom", store: store)
         _playlistLayout = AppStorage(wrappedValue: NativePlaylistLayoutMode.cards.rawValue, "native.playlistLayout", store: store)
         _ageFiltersJSON = AppStorage(wrappedValue: "{}", "native.playlistAgeFilters", store: store)
+    }
+
+    private var stageChromeVisible: Bool {
+        if let override = stageControlsVisibleForTesting { return override }
+        return stageWindowHovered || stageWindowFocused || stageInteracting
     }
 
     private var playlist: LibraryPlaylist? { library.snapshot.playlists.first { $0.id == selected } }
@@ -440,7 +452,7 @@ struct NativeLibraryView: View {
                         // While the home grid is shown during playback, the player
                         // page and its single web view stay mounted underneath, so
                         // browsing playlists never stops or reloads the music.
-                        playlistPage(playlist, metrics: metrics)
+                        playlistPage(playlist, metrics: metrics, viewportHeight: size.height)
                             .opacity(showsHome ? 0 : 1)
                             .allowsHitTesting(!showsHome)
                             .accessibilityHidden(showsHome)
@@ -463,6 +475,7 @@ struct NativeLibraryView: View {
         .onPreferenceChange(NativeUIBounds.self) { observeBounds?($0) }
         .foregroundStyle(.white).tint(.white).preferredColorScheme(.dark)
         .background(NativeWindowAttachment { account.attach($0); library.attach($0) })
+        .background(NativeWindowInteractionObserver(active: stage && !showsHome, hovered: $stageWindowHovered, focused: $stageWindowFocused))
         .background(NativeZoomKeyboard(zoom: $zoom))
         .focusedSceneValue(\.nativeInterfaceZoom, zoomBinding)
         .sheet(isPresented: $showingAccount) { NativeAccountView(account: account, localPlaylist: playlist, demo: library.isDemo || NativeUIEnvironment.isFixture, width: sheetWidth(650)) }
@@ -489,6 +502,15 @@ struct NativeLibraryView: View {
         }
         // A different (or closed) library invalidates the session and the page.
         .onChange(of: libraryGeneration) { stopPlayback(); selectPage(nil); showingHome = false; stage = false; playlistToRemove = nil }
+        .onChange(of: stage) { _, isStage in
+            if isStage {
+                stageWindowFocused = NSApplication.shared.isActive && NSApplication.shared.keyWindow != nil
+            } else {
+                stageWindowHovered = false
+                stageWindowFocused = false
+                stageInteracting = false
+            }
+        }
         .onChange(of: excludeWatched) { queuePreparation.cancelIfMismatch(excludeWatched: excludeWatched, maxAgeYears: selectedAgeFilter) }
         .onChange(of: ageFiltersJSON) { queuePreparation.cancelIfMismatch(excludeWatched: excludeWatched, maxAgeYears: selectedAgeFilter) }
         .onExitCommand { if stage { stage = false } }
@@ -813,10 +835,10 @@ struct NativeLibraryView: View {
 
     // MARK: Playlist page
 
-    private func playlistPage(_ playlist: LibraryPlaylist, metrics: NativePlayerLayout) -> some View {
+    private func playlistPage(_ playlist: LibraryPlaylist, metrics: NativePlayerLayout, viewportHeight: CGFloat) -> some View {
         ScrollViewReader { scroll in
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+                VStack(alignment: stage ? .center : .leading, spacing: metrics.sectionSpacing) {
                     if !stage { playlistHeading(playlist, metrics: metrics, scroll: scroll) }
                     playerColumns(metrics, playlist: playlist, scroll: scroll).id("player")
                     if !stage {
@@ -825,10 +847,11 @@ struct NativeLibraryView: View {
                         footer
                     }
                 }
-                .frame(width: metrics.contentWidth, alignment: .leading)
-                .padding(.top, metrics.pageTopInset).padding(.bottom, 28)
-                .frame(maxWidth: .infinity)
-            }.scrollIndicators(.visible)
+                .frame(width: metrics.contentWidth, alignment: stage ? .center : .leading)
+                .padding(.top, stage ? metrics.inset : metrics.pageTopInset)
+                .padding(.bottom, stage ? metrics.inset : 28)
+                .frame(maxWidth: .infinity, minHeight: stage ? viewportHeight : nil, alignment: stage ? .center : .top)
+            }.scrollIndicators(stage && !stageChromeVisible ? .never : .visible)
         }
     }
 
@@ -923,7 +946,7 @@ struct NativeLibraryView: View {
     }
 
     private func playerColumns(_ metrics: NativePlayerLayout, playlist: LibraryPlaylist, scroll: ScrollViewProxy) -> some View {
-        let layout = metrics.horizontal ? AnyLayout(HStackLayout(alignment: .top, spacing: 20)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 20))
+        let layout = metrics.horizontal ? AnyLayout(HStackLayout(alignment: .top, spacing: 20)) : AnyLayout(VStackLayout(alignment: stage ? .center : .leading, spacing: 20))
         let idleItems = filteredOccurrences
         let activeFilter = filterBadgeText(for: playlist.id)
         let clearAction: (() -> Void)? = hasActiveFilter ? { clearFilters(for: playlist) } : nil
@@ -932,16 +955,20 @@ struct NativeLibraryView: View {
                 if let listening {
                     NativeLiveDeck(coordinator: listening.coordinator, session: listening, showArtwork: $showArtwork, focus: $focus,
                         stage: $stage, metrics: metrics, demo: library.isDemo, restart: { restartPlayback(listening, automatically: $0) },
-                        covered: showsHome)
+                        covered: showsHome, stageChromeVisible: stageChromeVisible,
+                        onStageInteractionChanged: { stageInteracting = $0 })
                         .id(listening.id)
                 } else {
                     NativeIdleDeck(item: idleItems.first, count: idleItems.count, showArtwork: $showArtwork, focus: $focus,
-                        stage: $stage, metrics: metrics, demo: library.isDemo) {
+                        stage: $stage, metrics: metrics, demo: library.isDemo, stageChromeVisible: stageChromeVisible) {
                             beginSession(items: idleItems, playlist: playlist, index: 0, autoplay: true, inOrder: true,
                                          maxAgeYears: selectedAgeFilter, excludeWatched: excludeWatched)
                         }
                 }
-            }.frame(width: metrics.playerWidth).nativeBounds("deck")
+            }
+            .frame(width: metrics.stageDeckWidth)
+            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88), value: stageChromeVisible)
+            .nativeBounds("deck")
             if !stage {
                 Group {
                     if let listening {
@@ -960,7 +987,7 @@ struct NativeLibraryView: View {
                     }
                 }.frame(width: metrics.queueWidth).id("queue")
             }
-        }.frame(width: metrics.contentWidth, alignment: .leading)
+        }.frame(width: metrics.contentWidth, alignment: stage ? .center : .leading)
     }
 
     private func shufflePanel(_ playlist: LibraryPlaylist, metrics: NativePlayerLayout, scroll: ScrollViewProxy) -> some View {
