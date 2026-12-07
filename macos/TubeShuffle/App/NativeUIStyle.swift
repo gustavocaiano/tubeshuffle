@@ -267,9 +267,14 @@ struct NativePlayerLayout {
     let inset: CGFloat
     let compactChrome: Bool
     let narrow: Bool
+    let stage: Bool
     let focus: Bool
     let showArtwork: Bool
-    var stackedViewControls: Bool { playerWidth - cardInset * 2 < 260 }
+    var stageDeckWidth: CGFloat {
+        guard stage else { return playerWidth }
+        return focus ? min(playerWidth, 460) : playerWidth
+    }
+    var stackedViewControls: Bool { stageDeckWidth - cardInset * 2 < 260 }
     var stackedVolume: Bool { playerWidth - cardInset * 2 < 360 }
     var cardInset: CGFloat { compactChrome ? 12 : 16 }
     var pageTopInset: CGFloat { if narrow { return 8 }; return compactChrome ? 12 : 24 }
@@ -277,15 +282,29 @@ struct NativePlayerLayout {
     var navigationHeight: CGFloat { if narrow { return 40 }; return compactChrome ? 44 : 54 }
     var headingHeight: CGFloat { if narrow { return 80 }; return compactChrome ? 44 : 60 }
     var viewControlsHeight: CGFloat { if stackedViewControls { return 70 }; return compactChrome ? 34 : 38 }
-    var transportHeight: CGFloat { (compactChrome ? 68 : 80) + (stackedVolume ? 26 : 0) }
-    var mediaHeight: CGFloat { if !focus { return videoHeight }; return showArtwork ? 128 : 0 }
+    var transportHeight: CGFloat {
+        if stage { return compactChrome ? 108 : 116 }
+        return (compactChrome ? 68 : 80) + (stackedVolume ? 26 : 0)
+    }
+    var mediaHeight: CGFloat {
+        if !focus { return videoHeight }
+        if stage { return showArtwork ? 104 : 0 }
+        return showArtwork ? 128 : 0
+    }
     var deckOverhead: CGFloat {
-        viewControlsHeight + (compactChrome ? 48 : 64) + transportHeight
+        if stage {
+            // Reserve space for the revealed Stage controls so WKWebView keeps
+            // the same 16:9 dimensions across resting and revealed states.
+            let spacing = CGFloat((compactChrome ? 10 : 12) * 3)
+            return viewControlsHeight + (compactChrome ? 54 : 60) + transportHeight + spacing + cardInset * 2
+        }
+        return viewControlsHeight + (compactChrome ? 48 : 64) + transportHeight
             + (compactChrome ? 24 : 36) + cardInset * 2
     }
     var deckHeight: CGFloat { mediaHeight + deckOverhead }
-    var videoWidth: CGFloat { min(playerWidth - cardInset * 2, videoHeight * 16 / 9) }
+    var videoWidth: CGFloat { min(stageDeckWidth - cardInset * 2, videoHeight * 16 / 9) }
     init(width: CGFloat, height: CGFloat, stage: Bool = false, focus: Bool = false, showArtwork: Bool = true, scale: CGFloat = 1) {
+        self.stage = stage
         self.focus = focus
         self.showArtwork = showArtwork
         narrow = width < 660
@@ -295,10 +314,11 @@ struct NativePlayerLayout {
         horizontal = contentWidth >= 940 && !stage
         queueWidth = horizontal ? min(328, contentWidth * 0.28) : contentWidth
         playerWidth = horizontal ? contentWidth - queueWidth - 20 : contentWidth
-        var top = pageTopInset
+        var top = stage ? inset : pageTopInset
         if !stage { top += navigationHeight + headingHeight + sectionSpacing }
-        let ideal = (playerWidth - cardInset * 2) * 9 / 16
-        let viewportLimit = max(200 / scale, height - top - deckOverhead - 8 / scale)
+        let bottom = stage ? inset + 4 / scale : 8 / scale
+        let ideal = (stageDeckWidth - cardInset * 2) * 9 / 16
+        let viewportLimit = max(200 / scale, height - top - bottom - deckOverhead)
         videoHeight = min(ideal, viewportLimit)
     }
 }
@@ -383,4 +403,138 @@ final class NativeZoomKeyView: NSView {
 func nativeTimeLabel(_ seconds: Double) -> String {
     let value = Int(max(0, seconds.isFinite ? seconds : 0))
     return String(format: "%d:%02d", value / 60, value % 60)
+}
+
+/// Tracks window focus and pointer hover (including when the window is unfocused
+/// on the side) so Stage mode reveals controls on hover or app focus.
+struct NativeWindowInteractionObserver: NSViewRepresentable {
+    let active: Bool
+    @Binding var hovered: Bool
+    @Binding var focused: Bool
+
+    func makeNSView(context: Context) -> NativeWindowInteractionView {
+        let view = NativeWindowInteractionView()
+        view.onChange = { isHovered, isFocused in
+            if hovered != isHovered { hovered = isHovered }
+            if focused != isFocused { focused = isFocused }
+        }
+        view.isActive = active
+        return view
+    }
+
+    func updateNSView(_ view: NativeWindowInteractionView, context: Context) {
+        view.onChange = { isHovered, isFocused in
+            if hovered != isHovered { hovered = isHovered }
+            if focused != isFocused { focused = isFocused }
+        }
+        view.setActive(active)
+    }
+
+    static func dismantleNSView(_ view: NativeWindowInteractionView, coordinator: ()) {
+        view.detach()
+    }
+}
+
+final class NativeWindowInteractionView: NSView {
+    var onChange: ((_ hovered: Bool, _ focused: Bool) -> Void)?
+    var isActive = false
+    private weak var observedWindow: NSWindow?
+    private var trackingArea: NSTrackingArea?
+
+    func setActive(_ active: Bool) {
+        guard isActive != active else {
+            if active, observedWindow !== window { reattach() }
+            return
+        }
+        isActive = active
+        if active { reattach() }
+        else { detach() }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if isActive { reattach() }
+        else { detach() }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let area = trackingArea {
+            removeTrackingArea(area)
+            trackingArea = nil
+        }
+        guard isActive, window != nil else { return }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    private func reattach() {
+        detach()
+        guard isActive, let window else { return }
+        observedWindow = window
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(handleWindowOrAppChange(_:)),
+                           name: NSWindow.didBecomeKeyNotification, object: window)
+        center.addObserver(self, selector: #selector(handleWindowOrAppChange(_:)),
+                           name: NSWindow.didResignKeyNotification, object: window)
+        center.addObserver(self, selector: #selector(handleWindowOrAppChange(_:)),
+                           name: NSWindow.didResizeNotification, object: window)
+        center.addObserver(self, selector: #selector(handleWindowOrAppChange(_:)),
+                           name: NSApplication.didBecomeActiveNotification, object: NSApplication.shared)
+        center.addObserver(self, selector: #selector(handleWindowOrAppChange(_:)),
+                           name: NSApplication.didResignActiveNotification, object: NSApplication.shared)
+        updateTrackingAreas()
+        DispatchQueue.main.async { [weak self] in
+            self?.syncState()
+        }
+    }
+
+    @objc private func handleWindowOrAppChange(_ notification: Notification) {
+        syncState()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isActive else { return }
+        onChange?(true, currentFocused())
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard isActive else { return }
+        onChange?(false, currentFocused())
+    }
+
+    private func currentFocused() -> Bool {
+        guard let window = observedWindow ?? self.window else { return false }
+        return (window.isKeyWindow || window.attachedSheet != nil) && NSApplication.shared.isActive
+    }
+
+    private func isPointerOverWindow(_ window: NSWindow) -> Bool {
+        guard let contentView = window.contentView else { return false }
+        let location = contentView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard contentView.bounds.contains(location) else { return false }
+        let topWindowNumber = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
+        return topWindowNumber == window.windowNumber
+    }
+
+    private func syncState() {
+        guard isActive, let window = observedWindow ?? self.window else { return }
+        onChange?(isPointerOverWindow(window), currentFocused())
+    }
+
+    func detach() {
+        NotificationCenter.default.removeObserver(self)
+        if let area = trackingArea { removeTrackingArea(area) }
+        trackingArea = nil
+        observedWindow = nil
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
 }

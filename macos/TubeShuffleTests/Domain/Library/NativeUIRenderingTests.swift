@@ -174,22 +174,24 @@ final class NativeUIRenderingTests: XCTestCase {
         var measurements: [[String: Any]] = []
         // These render real SwiftUI views. The media region in live cases uses a
         // static bundled fixture instead of YouTube; no audio/network claim.
-        for (name, size, live, focus, stage, artwork, zoom) in [
-            ("ready-1280x860", NSSize(width: 1280, height: 860), false, false, false, true, 1.0),
-            ("paused-1280x860", NSSize(width: 1280, height: 860), true, false, false, true, 1.0),
-            ("paused-1100x720", NSSize(width: 1100, height: 720), true, false, false, true, 1.0),
-            ("paused-760x680", NSSize(width: 760, height: 680), true, false, false, true, 1.0),
-            ("focus-1100x720", NSSize(width: 1100, height: 720), true, true, false, true, 1.0),
-            ("stage-1100x720", NSSize(width: 1100, height: 720), true, false, true, true, 1.0),
-            ("paused-1600x1000", NSSize(width: 1600, height: 1000), true, false, false, true, 1.0),
-            ("paused-480x680", NSSize(width: 480, height: 680), true, false, false, true, 1.0),
-            ("focus-480x680", NSSize(width: 480, height: 680), true, true, false, true, 1.0),
-            ("focus-no-artwork-480x680", NSSize(width: 480, height: 680), true, true, false, false, 1.0),
-            ("ready-focus-480x680", NSSize(width: 480, height: 680), false, true, false, true, 1.0),
-            ("zoom80-480x680", NSSize(width: 480, height: 680), true, false, false, true, 0.8),
-            ("zoom125-480x800", NSSize(width: 480, height: 800), true, false, false, true, 1.25),
-            ("focus-zoom125-480x680", NSSize(width: 480, height: 680), true, true, false, true, 1.25),
-            ("stage-focus-480x680", NSSize(width: 480, height: 680), true, true, true, true, 1.0)
+        for (name, size, live, focus, stage, stageControls, artwork, zoom) in [
+            ("ready-1280x860", NSSize(width: 1280, height: 860), false, false, false, nil as Bool?, true, 1.0),
+            ("paused-1280x860", NSSize(width: 1280, height: 860), true, false, false, nil, true, 1.0),
+            ("paused-1100x720", NSSize(width: 1100, height: 720), true, false, false, nil, true, 1.0),
+            ("paused-760x680", NSSize(width: 760, height: 680), true, false, false, nil, true, 1.0),
+            ("focus-1100x720", NSSize(width: 1100, height: 720), true, true, false, nil, true, 1.0),
+            ("stage-1100x720", NSSize(width: 1100, height: 720), true, false, true, false, true, 1.0),
+            ("stage-revealed-1100x720", NSSize(width: 1100, height: 720), true, false, true, true, true, 1.0),
+            ("paused-1600x1000", NSSize(width: 1600, height: 1000), true, false, false, nil, true, 1.0),
+            ("paused-480x680", NSSize(width: 480, height: 680), true, false, false, nil, true, 1.0),
+            ("focus-480x680", NSSize(width: 480, height: 680), true, true, false, nil, true, 1.0),
+            ("focus-no-artwork-480x680", NSSize(width: 480, height: 680), true, true, false, nil, false, 1.0),
+            ("ready-focus-480x680", NSSize(width: 480, height: 680), false, true, false, nil, true, 1.0),
+            ("zoom80-480x680", NSSize(width: 480, height: 680), true, false, false, nil, true, 0.8),
+            ("zoom125-480x800", NSSize(width: 480, height: 800), true, false, false, nil, true, 1.25),
+            ("focus-zoom125-480x680", NSSize(width: 480, height: 680), true, true, false, nil, true, 1.25),
+            ("stage-focus-480x680", NSSize(width: 480, height: 680), true, true, true, false, true, 1.0),
+            ("stage-focus-revealed-480x680", NSSize(width: 480, height: 680), true, true, true, true, true, 1.0)
         ] {
             let library = NativeLibraryModel()
             library.openDemo()
@@ -201,7 +203,8 @@ final class NativeUIRenderingTests: XCTestCase {
             let session: NativeListeningSession? = live ? NativeListeningSession(items: fixture.occurrences, playlist: fixture.playlists[0], library: library,
                 testHooks: .init(load: { _, _ in }, progress: { _ in (0, 100) }, draw: { 0.5 })) : nil
             var bounds: [String: CGRect] = [:]
-            let root = NativeLibraryView(library: library, preferences: preferences, session: session, stage: stage) { bounds = $0 }
+            let root = NativeLibraryView(library: library, preferences: preferences, session: session, stage: stage,
+                                         stageControlsVisibleForTesting: stageControls) { bounds = $0 }
             let host = NSHostingView(rootView: root)
             let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -251,6 +254,19 @@ final class NativeUIRenderingTests: XCTestCase {
             XCTAssertLessThanOrEqual(transport.maxY, size.height, "\(name): transport below viewport")
             XCTAssertLessThanOrEqual(deck.maxY, size.height, "\(name): deck below viewport")
             XCTAssertGreaterThan(transport.minY, media.maxY, name)
+            if stage, let revealed = stageControls {
+                XCTAssertNotNil(bounds["stage.author"], name)
+                XCTAssertNotNil(bounds["stage.progressBar"], name)
+                if revealed {
+                    XCTAssertNotNil(bounds["viewControls"], name)
+                    XCTAssertNotNil(bounds["stage.title"], name)
+                    XCTAssertNotNil(bounds["stage.transportButtons"], name)
+                } else {
+                    XCTAssertNil(bounds["viewControls"], "\(name): resting Stage must hide view controls")
+                    XCTAssertNil(bounds["stage.title"], "\(name): resting Stage must show only author text")
+                    XCTAssertNil(bounds["stage.transportButtons"], "\(name): resting Stage must hide transport buttons")
+                }
+            }
             // Keep the exact geometry asserted above; scrolling for an additional
             // capture updates the live preference dictionary asynchronously.
             let initialBounds = bounds
@@ -548,6 +564,60 @@ final class NativeUIRenderingTests: XCTestCase {
         XCTAssertEqual(loads, 0, "Layout, Focus and zoom must not request a media reload")
     }
 
+    func testStageRestingAndRevealedRetainWebViewAndRevealRecovery() async throws {
+        let library = NativeLibraryModel()
+        library.openDemo()
+        let fixture = NativeLibraryFixture.snapshot
+        var loads = 0
+        let session = NativeListeningSession(items: fixture.occurrences, playlist: fixture.playlists[0], library: library,
+            testHooks: .init(load: { _, _ in loads += 1 }, progress: { _ in (48, 127) }, draw: { 0.5 }))
+        let state = StageRevealTestState()
+        var bounds: [String: CGRect] = [:]
+        let size = NSSize(width: 480, height: 680)
+        let host = NSHostingView(rootView: StageRevealTestHost(state: state, session: session, size: size) { bounds = $0 })
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderBack(nil)
+        defer { session.coordinator.stop(); window.close(); library.closeLibrary() }
+
+        try await Task.sleep(nanoseconds: 200_000_000)
+        host.layoutSubtreeIfNeeded()
+        let restingVideo = try XCTUnwrap(bounds["video"])
+        XCTAssertNil(bounds["viewControls"])
+        XCTAssertNil(bounds["stage.title"])
+        XCTAssertNil(bounds["stage.transportButtons"])
+        XCTAssertNotNil(bounds["stage.author"])
+        XCTAssertNotNil(bounds["stage.progressBar"])
+        XCTAssertEqual(webViews(in: host).count, 1)
+        XCTAssertTrue(webViews(in: host).first === session.coordinator.player.webView)
+
+        state.chromeVisible = true
+        try await Task.sleep(nanoseconds: 200_000_000)
+        host.layoutSubtreeIfNeeded()
+        let revealedVideo = try XCTUnwrap(bounds["video"])
+        XCTAssertNotNil(bounds["viewControls"])
+        XCTAssertNotNil(bounds["stage.title"])
+        XCTAssertNotNil(bounds["stage.transportButtons"])
+        XCTAssertEqual(revealedVideo.width, restingVideo.width, accuracy: 1)
+        XCTAssertEqual(revealedVideo.height, restingVideo.height, accuracy: 1)
+        XCTAssertEqual(webViews(in: host).count, 1)
+        XCTAssertTrue(webViews(in: host).first === session.coordinator.player.webView)
+
+        state.chromeVisible = false
+        try await Task.sleep(nanoseconds: 200_000_000)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNil(bounds["viewControls"])
+        XCTAssertNil(bounds["stage.transportButtons"])
+        XCTAssertEqual(loads, 0, "Toggling Stage chrome must not request a media reload")
+
+        session.coordinator.player.onEvent?(.webContentTerminated)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNotNil(bounds["viewControls"], "Recovery state must reveal Stage controls even when unfocused")
+        XCTAssertNotNil(bounds["playback.tryAgain"])
+    }
+
     func testCommandZoomWithWebViewFocusedAndWindowCloseStopsThePlayer() async throws {
         let library = NativeLibraryModel()
         library.openDemo()
@@ -621,6 +691,41 @@ final class NativeUIRenderingTests: XCTestCase {
         subject.stop()
         withExtendedLifetime(window) {}
     }
+}
+
+@MainActor
+private struct StageRevealTestHost: View {
+    @ObservedObject var state: StageRevealTestState
+    let session: NativeListeningSession
+    let size: NSSize
+    let observeBounds: ([String: CGRect]) -> Void
+
+    var body: some View {
+        let metrics = NativePlayerLayout(width: size.width, height: size.height, stage: state.stage, focus: state.focus, showArtwork: state.showArtwork, scale: 1)
+        NativeLiveDeck(
+            coordinator: session.coordinator,
+            session: session,
+            showArtwork: $state.showArtwork,
+            focus: $state.focus,
+            stage: $state.stage,
+            metrics: metrics,
+            demo: true,
+            restart: { _ in },
+            stageChromeVisible: state.chromeVisible
+        )
+        .frame(width: metrics.stageDeckWidth)
+        .frame(width: size.width, height: size.height, alignment: .center)
+        .coordinateSpace(name: "native.window")
+        .onPreferenceChange(NativeUIBounds.self) { observeBounds($0) }
+    }
+}
+
+@MainActor
+private final class StageRevealTestState: ObservableObject {
+    @Published var chromeVisible = false
+    @Published var focus = false
+    @Published var showArtwork = true
+    @Published var stage = true
 }
 
 @MainActor

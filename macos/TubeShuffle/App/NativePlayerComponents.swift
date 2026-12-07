@@ -74,6 +74,379 @@ struct NativeNowPlaying: View {
     }
 }
 
+/// Centered track metadata for Stage mode. At rest (`chromeVisible == false`) it
+/// shows only the author/channel name; when revealed it fades in the track
+/// counter, title, and publication date.
+struct NativeStageNowPlaying: View {
+    let caption: String
+    let title: String
+    let channel: String
+    var publishedAt: String? = nil
+    let chromeVisible: Bool
+    var compact = false
+
+    var body: some View {
+        let published = PublicationDate.shortLabel(publishedAt)
+        VStack(spacing: chromeVisible ? (compact ? 3 : 4) : 0) {
+            if chromeVisible {
+                Text(caption)
+                    .font(.system(size: compact ? 9 : 10))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .lineLimit(1)
+                    .transition(.opacity)
+                Text(title)
+                    .font(.system(size: compact ? 15 : 16, weight: .semibold))
+                    .tracking(-0.3)
+                    .lineLimit(1)
+                    .multilineTextAlignment(.center)
+                    .nativeBounds("stage.title")
+                    .transition(.opacity)
+            }
+            HStack(spacing: 6) {
+                Text(channel)
+                    .font(.system(size: chromeVisible ? (compact ? 11 : 12) : 13, weight: chromeVisible ? .regular : .medium))
+                    .foregroundStyle(chromeVisible ? NativeUIStyle.secondary : .white.opacity(0.80))
+                    .lineLimit(1)
+                    .nativeBounds("stage.author")
+                if chromeVisible, let published {
+                    Text("·")
+                        .font(.system(size: compact ? 11 : 12))
+                        .foregroundStyle(NativeUIStyle.secondary)
+                    HStack(spacing: 3) {
+                        Image(systemName: "calendar").font(.system(size: compact ? 9 : 10))
+                        Text(published)
+                    }
+                    .font(.system(size: compact ? 11 : 12))
+                    .foregroundStyle(NativeUIStyle.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .transition(.opacity)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+}
+
+/// Sleek capsule progress bar for Stage mode. At rest (`minimal == true`) it
+/// shows a thin glowing track without thumb or timestamps; when revealed it
+/// widens into a scrubbable bar with timestamps below.
+struct NativeStyledProgressBar: View {
+    let elapsed: Double
+    let duration: Double
+    let canSeek: Bool
+    let minimal: Bool
+    var occurrence: Int = 0
+    var idleDurationText: String? = nil
+    var onScrubbingChanged: ((Bool) -> Void)? = nil
+    var onSeek: ((_ seconds: Double, _ occurrence: Int) -> Void)? = nil
+
+    @State private var seeking = false
+    @State private var seekValue: Double = 0
+    @State private var seekOccurrence: Int?
+    @State private var hoveringBar = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var safeDuration: Double { duration.isFinite && duration > 0 ? duration : 0 }
+    private var displayedElapsed: Double {
+        let raw = seeking ? seekValue : elapsed
+        guard raw.isFinite else { return 0 }
+        return safeDuration > 0 ? min(safeDuration, max(0, raw)) : max(0, raw)
+    }
+    private var fraction: CGFloat {
+        guard safeDuration > 0 else { return 0 }
+        return CGFloat(min(1, max(0, displayedElapsed / safeDuration)))
+    }
+    private var interactive: Bool { !minimal && canSeek && safeDuration > 0 && onSeek != nil }
+    private var trackHeight: CGFloat {
+        if minimal { return 3.5 }
+        return (hoveringBar || seeking) && interactive ? 6 : 5
+    }
+    private var thumbDiameter: CGFloat { seeking ? 12 : (hoveringBar ? 11 : 10) }
+
+    var body: some View {
+        VStack(spacing: 5) {
+            GeometryReader { geometry in
+                let width = max(1, geometry.size.width)
+                let fillWidth = max(0, min(width, width * fraction))
+                let thumbHalf = thumbDiameter / 2
+                let thumbCenterX = min(max(thumbHalf, fillWidth), max(thumbHalf, width - thumbHalf))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(minimal ? 0.12 : 0.16))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.05), lineWidth: 0.5))
+                        .frame(height: trackHeight)
+                    if fillWidth > 0 {
+                        Capsule()
+                            .fill(LinearGradient(colors: [.white.opacity(0.74), .white], startPoint: .leading, endPoint: .trailing))
+                            .frame(width: min(width, max(trackHeight, fillWidth)), height: trackHeight)
+                            .shadow(color: .white.opacity(minimal ? 0.28 : 0.22), radius: minimal ? 5 : 4, y: 0)
+                    }
+                    if interactive {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: thumbDiameter, height: thumbDiameter)
+                            .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
+                            .position(x: thumbCenterX, y: geometry.size.height / 2)
+                            .transition(.scale(scale: 0.5).combined(with: .opacity))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            guard interactive else { return }
+                            if !seeking {
+                                seeking = true
+                                seekOccurrence = occurrence
+                                onScrubbingChanged?(true)
+                            } else if seekOccurrence != occurrence {
+                                return
+                            }
+                            let ratio = min(1, max(0, Double(value.location.x / width)))
+                            seekValue = ratio * safeDuration
+                        }
+                        .onEnded { value in
+                            guard seeking else { return }
+                            let targetOccurrence = seekOccurrence
+                            let ratio = min(1, max(0, Double(value.location.x / width)))
+                            let finalSeconds = ratio * safeDuration
+                            seeking = false
+                            seekOccurrence = nil
+                            onScrubbingChanged?(false)
+                            if let targetOccurrence, targetOccurrence == occurrence {
+                                onSeek?(finalSeconds, targetOccurrence)
+                            }
+                        }
+                )
+            }
+            .frame(height: minimal ? 14 : 18)
+            .onHover { inside in
+                guard !minimal else { hoveringBar = false; return }
+                if reduceMotion { hoveringBar = inside }
+                else { withAnimation(.easeOut(duration: 0.14)) { hoveringBar = inside } }
+            }
+            if !minimal {
+                HStack {
+                    Text(nativeTimeLabel(displayedElapsed))
+                    Spacer(minLength: 8)
+                    Text(idleDurationText ?? nativeTimeLabel(safeDuration))
+                }
+                .font(.system(size: 10))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.50))
+                .frame(height: 13)
+                .transition(.opacity)
+            }
+        }
+        .onChange(of: occurrence) { _, _ in
+            if seeking {
+                seeking = false
+                seekOccurrence = nil
+                onScrubbingChanged?(false)
+            }
+        }
+        .onChange(of: minimal) { _, isMinimal in
+            if isMinimal { hoveringBar = false }
+        }
+        .onDisappear {
+            if seeking {
+                seeking = false
+                seekOccurrence = nil
+                onScrubbingChanged?(false)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Playback position")
+        .accessibilityValue("\(nativeTimeLabel(displayedElapsed)) of \(idleDurationText ?? nativeTimeLabel(safeDuration))")
+        .accessibilityAdjustableAction { direction in
+            guard interactive else { return }
+            let delta: Double = direction == .increment ? 5 : -5
+            let target = min(safeDuration, max(0, displayedElapsed + delta))
+            onSeek?(target, occurrence)
+        }
+        .nativeBounds("stage.progressBar")
+    }
+}
+
+/// Sleek capsule volume slider for revealed Stage mode; commits on release to
+/// avoid flooding the embedded player bridge during drags.
+struct NativeStyledVolumeControl: View {
+    let volume: Double
+    let enabled: Bool
+    var onAdjustingChanged: ((Bool) -> Void)? = nil
+    let onChange: (Double) -> Void
+
+    @State private var dragging = false
+    @State private var dragValue: Double = 1
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var shown: Double {
+        let raw = dragging ? dragValue : volume
+        return raw.isFinite ? min(1, max(0, raw)) : 1
+    }
+
+    private var speakerSymbol: String {
+        if shown <= 0.001 { return "speaker.slash" }
+        if shown < 0.45 { return "speaker.wave.1" }
+        return "speaker.wave.2"
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: speakerSymbol)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(NativeUIStyle.secondary)
+                .frame(width: 14)
+            GeometryReader { geometry in
+                let width = max(1, geometry.size.width)
+                let fillWidth = width * CGFloat(shown)
+                let trackHeight: CGFloat = (hovered || dragging) && enabled ? 4.5 : 3.5
+                let thumbSize: CGFloat = dragging ? 10 : 9
+                let thumbHalf = thumbSize / 2
+                let thumbX = min(max(thumbHalf, fillWidth), max(thumbHalf, width - thumbHalf))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.16)).frame(height: trackHeight)
+                    if fillWidth > 0 {
+                        Capsule().fill(Color.white.opacity(0.86))
+                            .frame(width: min(width, max(trackHeight, fillWidth)), height: trackHeight)
+                    }
+                    if (hovered || dragging) && enabled {
+                        Circle().fill(Color.white)
+                            .frame(width: thumbSize, height: thumbSize)
+                            .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
+                            .position(x: thumbX, y: geometry.size.height / 2)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            guard enabled else { return }
+                            if !dragging {
+                                dragging = true
+                                onAdjustingChanged?(true)
+                            }
+                            dragValue = min(1, max(0, Double(value.location.x / width)))
+                        }
+                        .onEnded { value in
+                            guard dragging else { return }
+                            let next = min(1, max(0, Double(value.location.x / width)))
+                            dragging = false
+                            onAdjustingChanged?(false)
+                            onChange(next)
+                        }
+                )
+            }
+            .frame(width: 84, height: 18)
+            .onHover { inside in
+                if reduceMotion { hovered = inside }
+                else { withAnimation(.easeOut(duration: 0.14)) { hovered = inside } }
+            }
+        }
+        .opacity(enabled ? 1 : 0.4)
+        .onDisappear {
+            if dragging {
+                dragging = false
+                onAdjustingChanged?(false)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Volume")
+        .accessibilityValue("\(Int((shown * 100).rounded())) percent")
+        .accessibilityAdjustableAction { direction in
+            guard enabled else { return }
+            let delta = direction == .increment ? 0.1 : -0.1
+            onChange(min(1, max(0, shown + delta)))
+        }
+    }
+}
+
+struct NativeStageTransport: View {
+    @ObservedObject var coordinator: PlayerCoordinator
+    let minimal: Bool
+    var compact = false
+    var progressMaxWidth: CGFloat? = nil
+    var onInteractionChanged: ((Bool) -> Void)? = nil
+
+    @State private var scrubbingProgress = false
+    @State private var adjustingVolume = false
+
+    private func reportInteraction() {
+        onInteractionChanged?(scrubbingProgress || adjustingVolume)
+    }
+
+    var body: some View {
+        VStack(spacing: compact ? 8 : 10) {
+            NativeStyledProgressBar(
+                elapsed: coordinator.elapsed,
+                duration: coordinator.duration,
+                canSeek: coordinator.canSeek,
+                minimal: minimal,
+                occurrence: coordinator.occurrence,
+                onScrubbingChanged: { active in
+                    scrubbingProgress = active
+                    reportInteraction()
+                },
+                onSeek: { seconds, occurrence in
+                    coordinator.seek(to: seconds, occurrence: occurrence)
+                }
+            )
+            .frame(maxWidth: progressMaxWidth ?? .infinity)
+
+            if !minimal {
+                HStack(spacing: 14) {
+                    NativeIconButton(symbol: "backward.end", label: "Previous track") { coordinator.select(max(0, coordinator.index - 1)) }
+                        .disabled(!coordinator.canTransport || coordinator.index == 0)
+                        .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                    Button { coordinator.isPlaying ? coordinator.pause() : coordinator.play() } label: {
+                        Image(systemName: coordinator.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .offset(x: coordinator.isPlaying ? 0 : 1)
+                            .foregroundStyle(.black)
+                            .frame(width: compact ? 36 : 40, height: compact ? 36 : 40)
+                            .background(.white, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!coordinator.canTransport)
+                    .keyboardShortcut("p", modifiers: [.command, .option])
+                    .help(coordinator.isPlaying ? "Pause" : "Play")
+                    .accessibilityLabel(coordinator.isPlaying ? "Pause" : "Play")
+                    NativeIconButton(symbol: "forward.end", label: "Next track", action: coordinator.next)
+                        .disabled(!coordinator.canNext)
+                        .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                }
+                .frame(height: compact ? 36 : 40)
+                .nativeBounds("stage.transportButtons")
+                .transition(.opacity)
+
+                NativeStyledVolumeControl(
+                    volume: coordinator.volume,
+                    enabled: coordinator.canTransport,
+                    onAdjustingChanged: { active in
+                        adjustingVolume = active
+                        reportInteraction()
+                    },
+                    onChange: { coordinator.setVolume($0) }
+                )
+                .frame(height: 18)
+                .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .onDisappear {
+            if scrubbingProgress || adjustingVolume {
+                scrubbingProgress = false
+                adjustingVolume = false
+                onInteractionChanged?(false)
+            }
+        }
+    }
+}
+
 struct NativeIdleDeck: View {
     let item: LibraryOccurrence?
     let count: Int
@@ -82,11 +455,20 @@ struct NativeIdleDeck: View {
     @Binding var stage: Bool
     let metrics: NativePlayerLayout
     let demo: Bool
+    var stageChromeVisible = true
     let play: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: metrics.compactChrome ? 8 : 12) {
-            NativePlayerViewControls(showArtwork: $showArtwork, focus: $focus, stage: $stage, compact: metrics.compactChrome, stacked: metrics.stackedViewControls)
+        let stageMinimal = stage && !stageChromeVisible
+        let progressMaxWidth: CGFloat? = stageMinimal
+            ? (focus ? min(260, metrics.stageDeckWidth - metrics.cardInset * 2) : metrics.videoWidth)
+            : nil
+        let idleDurationText = item.map { $0.duration > 0 ? nativeTimeLabel($0.duration) : "—" } ?? "—"
+        VStack(alignment: stage ? .center : .leading, spacing: stage ? (stageMinimal ? 12 : 10) : (metrics.compactChrome ? 8 : 12)) {
+            if !stage || !stageMinimal {
+                NativePlayerViewControls(showArtwork: $showArtwork, focus: $focus, stage: $stage, compact: metrics.compactChrome, stacked: metrics.stackedViewControls)
+                    .transition(.opacity)
+            }
             ZStack {
                 if focus {
                     if showArtwork { NativeFocusArtwork(item: item, demo: demo) }
@@ -94,32 +476,76 @@ struct NativeIdleDeck: View {
                     NativeArtwork(videoID: item.youtubeId, thumbnail: item.thumbnail, bundledDemo: demo, radius: 14)
                     LinearGradient(colors: [.black.opacity(0.1), .black.opacity(0.45)], startPoint: .top, endPoint: .bottom)
                 }
-                if !focus { Button(action: play) {
+                if !focus && !stageMinimal { Button(action: play) {
                     Image(systemName: "play.fill").font(.system(size: 24, weight: .semibold)).offset(x: 2)
                         .foregroundStyle(.black).frame(width: 64, height: 64).background(.white, in: Circle())
                         .shadow(color: .black.opacity(0.30), radius: 16, y: 4)
                 }.buttonStyle(.plain).help("Play this playlist").accessibilityLabel("Play this playlist in its displayed order").disabled(count == 0) }
-            }.frame(width: focus ? metrics.playerWidth - metrics.cardInset * 2 : metrics.videoWidth, height: metrics.mediaHeight)
+            }.frame(width: focus ? metrics.stageDeckWidth - metrics.cardInset * 2 : metrics.videoWidth, height: metrics.mediaHeight)
                 .background(focus ? Color.clear : Color.black).clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(stageMinimal && !focus ? 0.10 : 0), lineWidth: 1))
                 .accessibilityIdentifier("player.viewport").nativeBounds("media").frame(maxWidth: .infinity)
-            NativeNowPlaying(caption: "Ready to listen · \(count) videos", title: item?.title ?? "Your next listen starts here", channel: item?.channelTitle ?? "Choose a playlist from your library", publishedAt: item?.publishedAt, compact: metrics.compactChrome)
-            VStack(spacing: metrics.compactChrome ? 6 : 8) {
-                Rectangle().fill(NativeUIStyle.border).frame(height: 1)
-                HStack(spacing: 10) {
-                    Text("0:00")
-                    Capsule().fill(.white.opacity(0.15)).frame(height: 4)
-                    Text(item.map { $0.duration > 0 ? nativeTimeLabel($0.duration) : "—" } ?? "—")
-                }.font(.system(size: 10)).monospacedDigit().foregroundStyle(NativeUIStyle.secondary).frame(height: metrics.compactChrome ? 18 : 22)
-                HStack {
-                    Spacer()
-                    Image(systemName: "backward.end").foregroundStyle(.white.opacity(0.25)).frame(width: 36)
-                    Button(action: play) { Image(systemName: "play.fill").offset(x: 1).frame(width: metrics.compactChrome ? 36 : 42, height: metrics.compactChrome ? 36 : 42).foregroundStyle(.black).background(.white, in: Circle()) }
-                        .buttonStyle(.plain).help("Play this playlist").accessibilityLabel("Play this playlist in its displayed order").disabled(count == 0)
-                    Image(systemName: "forward.end").foregroundStyle(.white.opacity(0.25)).frame(width: 36)
-                    Spacer()
+            if stage {
+                NativeStageNowPlaying(
+                    caption: "Ready to listen · \(count) videos",
+                    title: item?.title ?? "Your next listen starts here",
+                    channel: item?.channelTitle ?? "Choose a playlist from your library",
+                    publishedAt: item?.publishedAt,
+                    chromeVisible: !stageMinimal,
+                    compact: metrics.compactChrome
+                )
+                VStack(spacing: metrics.compactChrome ? 8 : 10) {
+                    NativeStyledProgressBar(
+                        elapsed: 0,
+                        duration: item?.duration ?? 0,
+                        canSeek: false,
+                        minimal: stageMinimal,
+                        idleDurationText: idleDurationText
+                    )
+                    .frame(maxWidth: progressMaxWidth ?? .infinity)
+                    if !stageMinimal {
+                        HStack(spacing: 14) {
+                            Image(systemName: "backward.end").foregroundStyle(.white.opacity(0.25)).frame(width: 36)
+                            Button(action: play) {
+                                Image(systemName: "play.fill").offset(x: 1)
+                                    .frame(width: metrics.compactChrome ? 36 : 40, height: metrics.compactChrome ? 36 : 40)
+                                    .foregroundStyle(.black).background(.white, in: Circle())
+                            }
+                            .buttonStyle(.plain).help("Play this playlist")
+                            .accessibilityLabel("Play this playlist in its displayed order").disabled(count == 0)
+                            Image(systemName: "forward.end").foregroundStyle(.white.opacity(0.25)).frame(width: 36)
+                        }
+                        .frame(height: metrics.compactChrome ? 36 : 40)
+                        .nativeBounds("stage.transportButtons")
+                        .transition(.opacity)
+                    }
                 }
-            }.frame(height: metrics.transportHeight).nativeBounds("transport")
-        }.padding(metrics.cardInset).modifier(NativeCard())
+                .frame(maxWidth: .infinity)
+                .nativeBounds("transport")
+            } else {
+                NativeNowPlaying(caption: "Ready to listen · \(count) videos", title: item?.title ?? "Your next listen starts here", channel: item?.channelTitle ?? "Choose a playlist from your library", publishedAt: item?.publishedAt, compact: metrics.compactChrome)
+                VStack(spacing: metrics.compactChrome ? 6 : 8) {
+                    Rectangle().fill(NativeUIStyle.border).frame(height: 1)
+                    HStack(spacing: 10) {
+                        Text("0:00")
+                        Capsule().fill(.white.opacity(0.15)).frame(height: 4)
+                        Text(idleDurationText)
+                    }.font(.system(size: 10)).monospacedDigit().foregroundStyle(NativeUIStyle.secondary).frame(height: metrics.compactChrome ? 18 : 22)
+                    HStack {
+                        Spacer()
+                        Image(systemName: "backward.end").foregroundStyle(.white.opacity(0.25)).frame(width: 36)
+                        Button(action: play) { Image(systemName: "play.fill").offset(x: 1).frame(width: metrics.compactChrome ? 36 : 42, height: metrics.compactChrome ? 36 : 42).foregroundStyle(.black).background(.white, in: Circle()) }
+                            .buttonStyle(.plain).help("Play this playlist").accessibilityLabel("Play this playlist in its displayed order").disabled(count == 0)
+                        Image(systemName: "forward.end").foregroundStyle(.white.opacity(0.25)).frame(width: 36)
+                        Spacer()
+                    }
+                }.frame(height: metrics.transportHeight).nativeBounds("transport")
+            }
+        }
+        .padding(metrics.cardInset)
+        .background(RoundedRectangle(cornerRadius: 26).fill(NativeUIStyle.card).opacity(stageMinimal ? 0 : 1))
+        .overlay(RoundedRectangle(cornerRadius: 26).strokeBorder(NativeUIStyle.border, lineWidth: 1).opacity(stageMinimal ? 0 : 1))
+        .shadow(color: .black.opacity(stageMinimal ? 0 : 0.18), radius: 16, y: 8)
     }
 }
 
@@ -134,17 +560,29 @@ struct NativeLiveDeck: View {
     let demo: Bool
     let restart: (_ automatically: Bool) -> Void
     var covered = false
+    var stageChromeVisible = true
+    var onStageInteractionChanged: ((Bool) -> Void)? = nil
 
     private var current: PlayerCoordinator.Item { coordinator.queue[coordinator.index] }
     var body: some View {
-        VStack(alignment: .leading, spacing: metrics.compactChrome ? 8 : 12) {
-            NativePlayerViewControls(showArtwork: $showArtwork, focus: $focus, stage: $stage, compact: metrics.compactChrome, stacked: metrics.stackedViewControls)
+        let stageMinimal = stage && !stageChromeVisible && coordinator.recovery == nil
+        let progressMaxWidth: CGFloat? = stageMinimal
+            ? (focus ? min(260, metrics.stageDeckWidth - metrics.cardInset * 2) : metrics.videoWidth)
+            : nil
+        let trimmedChannel = current.channel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let author = (trimmedChannel?.isEmpty == false ? trimmedChannel! : session.playlist.title)
+        VStack(alignment: stage ? .center : .leading, spacing: stage ? (stageMinimal ? 12 : 10) : (metrics.compactChrome ? 8 : 12)) {
+            if !stage || !stageMinimal {
+                NativePlayerViewControls(showArtwork: $showArtwork, focus: $focus, stage: $stage, compact: metrics.compactChrome, stacked: metrics.stackedViewControls)
+                    .transition(.opacity)
+            }
             // Same NSViewRepresentable identity in Video, Focus, Stage and resize.
             // Focus uses real native hiding; no page visibility override or playback command.
             ZStack {
                 NativePlayerWebView(player: coordinator.player, hidden: focus, covered: covered)
                     .frame(width: metrics.videoWidth, height: metrics.videoHeight)
                     .background(focus ? Color.clear : Color.black).clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(stageMinimal && !focus ? 0.10 : 0), lineWidth: 1))
                     .accessibilityIdentifier("player.viewport").accessibilityHidden(focus).nativeBounds("video")
                 if focus && showArtwork {
                     NativeFocusArtwork(item: session.displayOccurrence(for: current), demo: demo)
@@ -152,12 +590,24 @@ struct NativeLiveDeck: View {
             }.frame(height: metrics.mediaHeight).frame(maxWidth: .infinity).clipped().nativeBounds("media")
             let position = "Track \(coordinator.index + 1) of \(coordinator.queue.count)"
             let currentOccurrence = session.displayOccurrence(for: current)
-            NativeNowPlaying(caption: coordinator.recoveryRequired ? position : "Now playing · \(position)",
-                title: current.title ?? current.videoID, channel: current.channel ?? session.playlist.title,
-                publishedAt: currentOccurrence?.publishedAt, compact: metrics.compactChrome)
+            if stage {
+                NativeStageNowPlaying(
+                    caption: coordinator.recoveryRequired ? position : "Now playing · \(position)",
+                    title: current.title ?? current.videoID,
+                    channel: author,
+                    publishedAt: currentOccurrence?.publishedAt,
+                    chromeVisible: !stageMinimal,
+                    compact: metrics.compactChrome
+                )
+            } else {
+                NativeNowPlaying(caption: coordinator.recoveryRequired ? position : "Now playing · \(position)",
+                    title: current.title ?? current.videoID, channel: author,
+                    publishedAt: currentOccurrence?.publishedAt, compact: metrics.compactChrome)
+            }
             if let recovery = coordinator.recovery {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: stage ? .center : .leading, spacing: 8) {
                     Text(recovery.message).font(.system(size: 12)).foregroundStyle(NativeUIStyle.secondary)
+                        .multilineTextAlignment(stage ? .center : .leading)
                     HStack(spacing: 12) {
                         Button("Retry playback") { restart(false) }
                             .buttonStyle(NativeActionStyle()).nativeBounds("playback.tryAgain")
@@ -167,16 +617,29 @@ struct NativeLiveDeck: View {
                             }.buttonStyle(NativeActionStyle()).nativeBounds("playback.openYouTube")
                         }
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxWidth: .infinity, alignment: stage ? .center : .leading)
+            } else if stage {
+                NativeStageTransport(
+                    coordinator: coordinator,
+                    minimal: stageMinimal,
+                    compact: metrics.compactChrome,
+                    progressMaxWidth: progressMaxWidth,
+                    onInteractionChanged: onStageInteractionChanged
+                )
+                .nativeBounds("transport")
             } else {
                 NativeTransport(coordinator: coordinator, compact: metrics.compactChrome, stackedVolume: metrics.stackedVolume)
                     .frame(height: metrics.transportHeight).nativeBounds("transport")
             }
-        }.padding(metrics.cardInset).modifier(NativeCard())
-            .background(NativeWindowAttachment { coordinator.attach(window: $0) })
-            .onChange(of: !covered && session.canRestartAutomatically, initial: true) { _, canRestart in
-                if canRestart { restart(true) }
-            }
+        }
+        .padding(metrics.cardInset)
+        .background(RoundedRectangle(cornerRadius: 26).fill(NativeUIStyle.card).opacity(stageMinimal ? 0 : 1))
+        .overlay(RoundedRectangle(cornerRadius: 26).strokeBorder(NativeUIStyle.border, lineWidth: 1).opacity(stageMinimal ? 0 : 1))
+        .shadow(color: .black.opacity(stageMinimal ? 0 : 0.18), radius: 16, y: 8)
+        .background(NativeWindowAttachment { coordinator.attach(window: $0) })
+        .onChange(of: !covered && session.canRestartAutomatically, initial: true) { _, canRestart in
+            if canRestart { restart(true) }
+        }
     }
 }
 
