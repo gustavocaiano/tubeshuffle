@@ -174,7 +174,7 @@ final class PlayerCoordinator: ObservableObject {
          mediaPublication: PlayerMediaPublication? = nil) {
         self.testHooks = testHooks
         self.mediaPublication = mediaPublication ?? (testHooks == nil ? .system : nil)
-        // The first instance starts at this volume, before any autoplay.
+        // The player starts at this volume, before any autoplay.
         let startingVolume = initialVolume.isFinite ? min(1, max(0, initialVolume)) : 1
         volume = startingVolume
         player.initialVolume = startingVolume
@@ -199,7 +199,7 @@ final class PlayerCoordinator: ObservableObject {
             case .iframeReady: self.record("iframe API ready")
             case .ready(let generation):
                 // The bridge tags readiness with the occurrence generation it was
-                // loaded under. Readiness is per instance: it never carries across
+                // loaded under. Readiness is per occurrence: it never carries across
                 // a load, is never treated as playing, does not prove the loaded
                 // video, and cannot undo a terminal startup failure: fail/timeout
                 // always require a restart, and recovery blocks every callback above.
@@ -228,7 +228,7 @@ final class PlayerCoordinator: ObservableObject {
                     return
                 }
                 if self.queueState.pending != nil {
-                    // The pending instance already replaced the previous player, so
+                    // The pending load has already taken over the player, so
                     // the previous occurrence cannot be trusted as active. Quarantine
                     // the session: the in-flight load completion is rejected below and
                     // has no further effects.
@@ -302,9 +302,9 @@ final class PlayerCoordinator: ObservableObject {
         guard ready, windowOpen, !recoveryRequired else { return }
         // Generation correlation replaces the former fail-closed second-transition
         // gate: the bridge tags each callback with the generation the coordinator
-        // issued for that player instance, so a Playing/Ended callback is buffered
+        // issued for that load, so a Playing/Ended callback is buffered
         // or processed only when it names the pending or active occurrence. The
-        // tag attributes to an instance, not to authenticated remote video identity.
+        // tag attributes to a load, not to authenticated remote video identity.
         guard queueState.expects(generation: generation) else {
             record("stale iframe state \(state) generation \(generation); expected \(queueState.expectedGeneration); rejected")
             return
@@ -392,7 +392,7 @@ final class PlayerCoordinator: ObservableObject {
 
     // Each issued player generation has a bounded readiness watchdog: a load
     // that completes without a ready callback requires a restart instead of
-    // leaving controls enabled against an unverified instance.
+    // leaving controls enabled against an unverified player.
     private func readinessWatchdog(_ token: Int, generation: Int) -> Task<Void, Never> {
         Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
@@ -468,7 +468,7 @@ final class PlayerCoordinator: ObservableObject {
             do {
                 // The request generation is strictly greater than every earlier
                 // occurrence, including retries and duplicate video IDs, so the
-                // bridge accepts it and tags this instance's callbacks with it.
+                // bridge accepts it and tags this item's callbacks with it.
                 if let testHooks { try await testHooks.load(videoID, request.generation) }
                 else { try await player.load(videoID: videoID, generation: request.generation) }
                 guard !recoveryRequired, windowOpen, generation == windowGeneration, queueState.pending?.generation == request.generation else { return }
@@ -499,7 +499,7 @@ final class PlayerCoordinator: ObservableObject {
                 let failedShuffle = stagedShuffledQueue != nil
                 _ = queueState.complete(request, success: false, markFailedTarget: !failedShuffle)
                 // DirectPlayer advances its generation before evaluating the load,
-                // so a failed load leaves the previous instance untrusted and its
+                // so a failed load leaves the previous occurrence untrusted and its
                 // controls must never re-enable. Fail closed: quarantine the
                 // pending occurrence like a pending error; there is no manual path
                 // that reuses the old occurrence.
@@ -701,7 +701,7 @@ final class PlayerCoordinator: ObservableObject {
                 // A stale evaluation that fails after a generation advance was
                 // already invalidated above and has no effect. A failure on a
                 // still-current ticket names the active occurrence: a ready
-                // instance that cannot answer a basic evaluation cannot be
+                // player that cannot answer a basic evaluation cannot be
                 // trusted for further observations, so the session fails closed.
                 guard progressAdmission.isCurrent(id: ticket.id, generation: ticket.generation), !recoveryRequired, windowOpen else { return }
                 elapsed = 0; duration = 0
