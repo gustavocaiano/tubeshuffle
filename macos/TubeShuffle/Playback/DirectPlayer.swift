@@ -11,22 +11,29 @@ final class CoverableWebView: WKWebView {
 }
 
 // Owns one web view for the coordinator's lifetime. Generations attribute callbacks
-// to player instances, not authenticated remote video identity; the top-level API
+// to coordinator loads, not authenticated remote video identity; the top-level API
 // script can still forge messages. Main-frame/origin checks remain essential.
+//
+// Later items load into the same iframe. Since Safari 27.3, WebKit refuses to start
+// audible playback in a hidden page (window minimized or covered, app hidden, Focus)
+// without a click, unless that same document was playing within the last 10 seconds.
+// A new iframe per item never qualifies: the queue would advance without playing.
 @MainActor
 final class DirectPlayer: NSObject, WKNavigationDelegate {
     enum Event { case iframeReady, ready(Int), state(Int, Int), error(Int, Int), autoplayBlocked(Int), webContentTerminated, failure }
     var onEvent: ((Event) -> Void)?
     let webView: CoverableWebView
-    /// Volume (0...1) the first instance starts at; later instances keep the last one set.
+    /// Volume (0...1) the player starts at; later items keep the last one set.
     var initialVolume: Double = 1
+    /// Tests replace YouTube's API with a local stand-in.
+    var apiScript = "https://www.youtube.com/iframe_api"
     private let proxy = MessageProxy()
     private let origin = "https://com.tubeshuffle.playbacklab"
     private var initialNavigation = true
     private enum Lifecycle { case idle, started, stopped }
     private var lifecycle = Lifecycle.idle
     // Generation 1 is the initial fixture. The coordinator supplies strictly larger
-    // generations for replacements, before issuing commands for that occurrence.
+    // generations for later items, before issuing commands for that occurrence.
     private(set) var generation = 1
     private let maximumGeneration = 9_007_199_254_740_991
 
@@ -51,41 +58,57 @@ final class DirectPlayer: NSObject, WKNavigationDelegate {
         <!doctype html><html><head><meta name="referrer" content="strict-origin-when-cross-origin">
         <style>html,body,#container {width:100%;height:100%;margin:0} #container iframe {display:block;width:100%;height:100%;border:0}</style></head>
         <body><div id="container"></div><script>
-        let player = null, currentGeneration = 0, playerReady = false, desiredVolume = \(startingVolume);
+        let player = null, currentGeneration = 0, currentVideo = '', playerReady = false, switching = false, desiredVolume = \(startingVolume);
         function emit(type,value,generation) { window.webkit.messageHandlers.events.postMessage({type:type,value:value,generation:generation}); }
-        function replacePlayer(generation, videoId, autoplay) {
+        function load(generation, videoId, autoplay) {
           if (!Number.isSafeInteger(generation) || generation <= currentGeneration) throw new Error('stale generation');
           currentGeneration = generation;
-          playerReady = false;
+          currentVideo = videoId;
+          switching = playerReady;
+          if (switching) player.loadVideoById(videoId);
+          else createPlayer(autoplay);
+        }
+        function createPlayer(autoplay) {
           if (player) { player.destroy(); player = null; }
           const container = document.getElementById('container');
           container.replaceChildren();
           const node = document.createElement('div');
-          node.id = 'player-' + generation;
+          node.id = 'player-' + currentGeneration;
           container.appendChild(node);
-          const active = () => generation === currentGeneration;
-          player = new YT.Player(node.id, {width:'100%',height:'100%',videoId:videoId,
+          player = new YT.Player(node.id, {width:'100%',height:'100%',videoId:currentVideo,
             playerVars:{origin:'\(origin)',playsinline:1},
-            events:{onReady:e=>{ if (!active()) return; playerReady = true; e.target.setVolume(desiredVolume); emit('ready',null,generation); if (autoplay) e.target.playVideo(); },
-              onStateChange:e=>{ if (active()) emit('state',e.data,generation); },
-              onError:e=>{ if (active()) emit('error',e.data,generation); },
-              onAutoplayBlocked:()=>{ if (active()) emit('autoplayBlocked',null,generation); }}});
+            events:{onReady:e=>{ if (e.target !== player) return; playerReady = true; player.setVolume(desiredVolume); emit('ready',null,currentGeneration); if (autoplay) player.playVideo(); },
+              onStateChange:e=>forward('state',e.data,e.target),
+              onError:e=>forward('error',e.data,e.target),
+              onAutoplayBlocked:e=>forward('autoplayBlocked',null,e.target)}});
+        }
+        // After a load, callbacks can still be about the previous video. The new item
+        // is ready, and its callbacks count, once the iframe names the video it asked for.
+        function forward(type,value,target) {
+          if (target !== player) return;
+          if (switching) {
+            if (!String(player.getVideoUrl()).includes(currentVideo)) return;
+            switching = false;
+            emit('ready',null,currentGeneration);
+          }
+          emit(type,value,currentGeneration);
         }
         function onYouTubeIframeAPIReady() {
           emit('iframeReady',null,null);
-          replacePlayer(1,'\(videoID)',false);
+          load(1,'\(videoID)',false);
         }
         function command(kind,generation,value) {
-          if (generation !== currentGeneration || !playerReady || !player) throw new Error('stale or not ready');
+          if (generation !== currentGeneration || !playerReady || switching) throw new Error('stale or not ready');
           if (kind === 'play') player.playVideo();
           else if (kind === 'pause') player.pauseVideo();
           else if (kind === 'seek') player.seekTo(value,true);
           else if (kind === 'volume') { desiredVolume = value; player.setVolume(value); }
-          else if (kind === 'time') return player.getCurrentTime();
-          else if (kind === 'duration') return player.getDuration();
+          // YouTube drops both values on every load; 0 means not known yet.
+          else if (kind === 'time') return player.getCurrentTime() || 0;
+          else if (kind === 'duration') return player.getDuration() || 0;
           else throw new Error('unknown command');
         }
-        </script><script src="https://www.youtube.com/iframe_api" onerror="emit('failure',null,null)"></script></body></html>
+        </script><script src="\(apiScript)" onerror="emit('failure',null,null)"></script></body></html>
         """, baseURL: base)
         return true
     }
@@ -128,7 +151,7 @@ final class DirectPlayer: NSObject, WKNavigationDelegate {
         guard generation > self.generation, generation <= maximumGeneration,
               videoID.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil else { throw BridgeError.invalid }
         self.generation = generation
-        _ = try await evaluate("replacePlayer(\(generation),'\(videoID)',true)")
+        _ = try await evaluate("load(\(generation),'\(videoID)',true)")
     }
     func seek(to value: Double, generation: Int) async throws {
         guard generation == self.generation, value.isFinite && value >= 0 else { throw BridgeError.invalid }

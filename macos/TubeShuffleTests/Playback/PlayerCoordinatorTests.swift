@@ -351,3 +351,48 @@ final class PlayerCoordinatorTests: XCTestCase {
         }
     }
 }
+
+/// The real page script in WebKit, with a local stand-in for YouTube's API.
+@MainActor
+final class DirectPlayerTests: XCTestCase {
+    func testLaterItemsReuseThePlayerAndIgnoreCallbacksAboutThePreviousVideo() async throws {
+        let api = """
+        let players = 0, fake;
+        window.YT = {Player: class {
+          constructor(id, options) { players += 1; fake = this; this.events = options.events; queueMicrotask(() => this.fire('onReady', null)); }
+          fire(name, data) { this.events[name]({target: this, data: data}); }
+          loadVideoById(id) { this.requested = id; this.url = undefined; }
+          getVideoUrl() { return this.url; }
+          getCurrentTime() { return undefined; }
+          setVolume() {}
+          destroy() {}
+        }};
+        onYouTubeIframeAPIReady();
+        """
+        let player = DirectPlayer()
+        player.apiScript = "data:text/javascript;base64," + Data(api.utf8).base64EncodedString()
+        defer { player.stop() }
+        var events: [String] = []
+        player.onEvent = { events.append("\($0)") }
+        func arrival(of event: String) async throws {
+            for _ in 0..<200 where !events.contains(event) { try await Task.sleep(nanoseconds: 50_000_000) }
+        }
+
+        XCTAssertTrue(player.start(videoID: "ScMzIvxBSi4"))
+        try await arrival(of: "ready(1)")
+        try await player.load(videoID: "jNQXAC9IVRw", generation: 2)
+        // The iframe has not switched yet, so this end is the previous video's.
+        _ = try await player.webView.evaluateJavaScript("fake.fire('onStateChange', 0); true")
+        _ = try await player.webView.evaluateJavaScript("""
+        fake.url = 'https://www.youtube.com/watch?v=' + fake.requested;
+        fake.fire('onStateChange', -1); fake.fire('onStateChange', 1); true
+        """)
+        try await arrival(of: "state(2, 1)")
+        XCTAssertEqual(events, ["iframeReady", "ready(1)", "ready(2)", "state(2, -1)", "state(2, 1)"])
+
+        let players = try await player.webView.evaluateJavaScript("players") as? Int
+        XCTAssertEqual(players, 1, "Since 27.3 WebKit keeps a new iframe silent while the window is hidden")
+        let elapsed = try await player.getCurrentTime(generation: 2)
+        XCTAssertEqual(elapsed, 0, "A position YouTube has not reported yet is not a bridge failure")
+    }
+}
