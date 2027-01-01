@@ -60,7 +60,7 @@ Run the historical lab explicitly with `--playback-lab`; `--local-oauth-diagnost
 
 ## Local delivery and browser coexistence
 
-The website remains available at **https://www.tubeshuffle.online/**. The native app does not replace it or open its browser profile. Web IndexedDB/localStorage and native SwiftData/queue files are separate. There is no automatic content, queue, history or preference sync. Account links are shared only when the account service is configured and working; the cloud stores IDs, not local library contents.
+The website's canonical address is **https://tubeshuffle.gcaiano.xyz/**. The native app does not replace it or open its browser profile. Web IndexedDB/localStorage and native SwiftData/queue files are separate. There is no automatic content, queue, history or preference sync. Account links are shared only when the account service is configured and working. The cloud stores playlist IDs.
 
 The 2026-11-05 anonymous check observed homepage **200** and playlist-links API **503**; the [initial Vercel audit](../docs/evidence/native-delivery/vercel-readonly-audit.json) identified five missing account variables. Those were [configured](../docs/evidence/native-delivery/configuration-apply.json), preserving existing variables and preview/development. The owner subsequently merged PR #10. On **2026-11-06**, production was verified **READY at `2bc341c`**, with all five variables and the integrated browser storage protection included in the deployed source. Homepage/dashboard returned **200** and the anonymous API returned **401**. No real browser profile or library was opened; these HTTP checks do not establish authenticated account or storage acceptance. Supabase's native callback, canonical Site URL and Google configuration were also rechecked without mutation. [Current evidence and owner handoff](../docs/evidence/native-acceptance-2026-11-06/README.md). The agent did not perform the merge/deploy or any SQL migration. Future production changes still require separate authorization.
 
@@ -119,7 +119,7 @@ Public setup JSON has exactly these fields (replace the placeholders before load
   "version": 1,
   "supabaseOrigin": "https://YOUR_PROJECT.supabase.co",
   "publishableKey": "<verified project publishable key>",
-  "applicationAPIOrigin": "https://www.tubeshuffle.online"
+  "applicationAPIOrigin": "https://tubeshuffle.gcaiano.xyz"
 }
 ```
 
