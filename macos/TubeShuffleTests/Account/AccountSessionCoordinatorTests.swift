@@ -192,7 +192,7 @@ final class AccountSessionCoordinatorTests: XCTestCase {
         XCTAssertFalse(model.configured)
         XCTAssertFalse(model.canFetchPlaylists)
         XCTAssertTrue(model.loadTubeShuffleSetup())
-        XCTAssertEqual(model.apiURL, "https://www.tubeshuffle.online")
+        XCTAssertEqual(model.apiURL, "https://tubeshuffle.gcaiano.xyz")
         XCTAssertEqual(model.supabaseURL, "https://rkgbxjwmnlsmguhctguf.supabase.co")
         XCTAssertTrue(model.publishableKey.hasPrefix("sb_publishable_"))
         XCTAssertFalse(model.configured)

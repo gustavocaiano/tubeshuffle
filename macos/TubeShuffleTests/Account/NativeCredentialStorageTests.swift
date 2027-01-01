@@ -47,6 +47,24 @@ final class NativeCredentialStorageTests: XCTestCase {
     private let session = NativeCredentialStorage.sessionKey
     private let verifier = NativeCredentialStorage.verifierKey
 
+    func testProductionDomainChangeKeepsExistingCredentials() throws {
+        let supabase = try XCTUnwrap(URL(string: "https://example.supabase.co"))
+        let previous = try NativeAccountConfiguration(supabaseOrigin: supabase, publishableKey: "sb_publishable_synthetic",
+            applicationAPIOrigin: XCTUnwrap(URL(string: "https://www.tubeshuffle.online")))
+        let current = try NativeAccountConfiguration(supabaseOrigin: supabase, publishableKey: "sb_publishable_synthetic",
+            applicationAPIOrigin: XCTUnwrap(URL(string: "https://tubeshuffle.gcaiano.xyz")))
+        let backend = NativeMemoryBackend()
+
+        let data = try sessionData()
+        try NativeCredentialStorage(configuration: previous, backend: backend).store(key: session, value: data)
+        XCTAssertEqual(try NativeCredentialStorage(configuration: current, backend: backend).retrieve(key: session), data)
+
+        let personalTokenBytes = Data(repeating: 7, count: 32)
+        _ = try NativePersonalImportCredential(configuration: previous, backend: backend).prepare(randomBytes: { personalTokenBytes })
+        XCTAssertEqual(try NativePersonalImportCredential(configuration: current, backend: backend).retrieve(),
+            PersonalImportToken.encode(personalTokenBytes))
+    }
+
     func testPersonalImportCredentialIsOriginBoundAndNeverOverwrites() throws {
         let first = try NativeAccountConfiguration(supabaseOrigin: XCTUnwrap(URL(string: "https://example.supabase.co")),
             publishableKey: "sb_publishable_synthetic", applicationAPIOrigin: XCTUnwrap(URL(string: "https://one.example")))

@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Navbar } from "@/components/layouts/Navbar";
 import { Footer } from "@/components/layouts/Footer";
 import { FaqAccordion } from "@/components/FaqAccordion";
+import { siteURL } from "@/lib/site";
 import {
   ArrowRight,
   CheckCircle2,
@@ -556,7 +557,7 @@ export default function HomePage() {
               "@context": "https://schema.org",
               "@type": "WebApplication",
               name: "TubeShuffle",
-              url: "https://tubeshuffle.com",
+              url: siteURL.href,
               description:
                 "Local-first YouTube playlist shuffler with Normal queues, Smart energy flow, and daily suggestions.",
               applicationCategory: "MultimediaApplication",

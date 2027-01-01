@@ -460,7 +460,7 @@ struct NativeAccountView: View {
                     Button("Use TubeShuffle") {
                         if account.loadTubeShuffleSetup() { account.configure() }
                     }.buttonStyle(NativeActionStyle(prominent: true)).accessibilityIdentifier("account.useTubeShuffle")
-                    Text("Uses tubeshuffle.online. Google sign-in is a separate step; nothing is uploaded automatically.")
+                    Text("Uses tubeshuffle.gcaiano.xyz. Google sign-in is a separate step. Nothing is uploaded automatically.")
                         .font(.callout).foregroundStyle(.secondary)
                     DisclosureGroup("Advanced settings", isExpanded: $advanced) {
                         VStack(alignment: .leading, spacing: 12) {

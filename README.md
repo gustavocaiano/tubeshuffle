@@ -10,11 +10,11 @@
 
 <p align="center">
   <strong>Live app:</strong>
-  <a href="https://tubeshuffle.online">tubeshuffle.online</a>
+  <a href="https://tubeshuffle.gcaiano.xyz">tubeshuffle.gcaiano.xyz</a>
 </p>
 
 <p align="center">
-  <a href="https://tubeshuffle.online">Open TubeShuffle</a> ·
+  <a href="https://tubeshuffle.gcaiano.xyz">Open TubeShuffle</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#self-hosting--development">Self-hosting</a>
 </p>
@@ -38,7 +38,7 @@ Paste a public YouTube playlist, import it into your browser, and listen with a 
 
 ## How it works
 
-1. Open [tubeshuffle.online](https://tubeshuffle.online).
+1. Open [tubeshuffle.gcaiano.xyz](https://tubeshuffle.gcaiano.xyz).
 2. Paste a public YouTube playlist URL.
 3. Import the playlist.
 4. Choose Normal or Smart shuffle.
@@ -48,7 +48,7 @@ Your playlists stay on your device. Clearing browser storage will remove them.
 
 ## This repository
 
-This is the source code for the live TubeShuffle app at [tubeshuffle.online](https://tubeshuffle.online).
+This is the source code for the live TubeShuffle app at [tubeshuffle.gcaiano.xyz](https://tubeshuffle.gcaiano.xyz).
 
 It is built with Next.js and uses a server-side YouTube API proxy so the public app does not expose the API key in the browser.
 

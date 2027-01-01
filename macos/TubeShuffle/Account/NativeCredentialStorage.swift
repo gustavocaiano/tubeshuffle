@@ -4,6 +4,13 @@ import Foundation
 import LocalAuthentication
 import Security
 
+private func credentialNamespaceOrigin(_ url: URL) -> String {
+    // Both production addresses serve the same backend. Keep the existing
+    // Keychain namespace while sending requests to the configured URL.
+    let origin = url.absoluteString
+    return origin == "https://tubeshuffle.gcaiano.xyz" ? "https://www.tubeshuffle.online" : origin
+}
+
 // Reserved for new installations only. This does not migrate any prior service.
 // The envelope identifies this format, not the writer's identity. Neither the
 // lock nor the read-before-mutation checks fence other processes or crashes.
@@ -95,7 +102,7 @@ final class NativeCredentialStorage: AuthLocalStorage, @unchecked Sendable {
         // Length separators make this unambiguous even if a future allowed
         // configuration component gains a delimiter. The publishable key is
         // public configuration, never a credential.
-        let canonical = [configuration.supabaseOrigin.absoluteString, configuration.applicationAPIOrigin.absoluteString,
+        let canonical = [configuration.supabaseOrigin.absoluteString, credentialNamespaceOrigin(configuration.applicationAPIOrigin),
                          configuration.publishableKey].map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
         let digest = SHA256.hash(data: Data(canonical.utf8))
         return servicePrefix + "." + digest.map { String(format: "%02x", $0) }.joined()
@@ -165,7 +172,7 @@ final class NativePersonalImportCredential {
     let service: String
 
     init(configuration: NativeAccountConfiguration, backend: (any NativeCredentialBackend)? = nil, allowInteraction: Bool = true) {
-        let origin = configuration.applicationAPIOrigin.absoluteString
+        let origin = credentialNamespaceOrigin(configuration.applicationAPIOrigin)
         let digest = SHA256.hash(data: Data(origin.utf8)).map { String(format: "%02x", $0) }.joined()
         service = "com.tubeshuffle.native.personal-import.v1." + digest
         self.backend = backend ?? NativeSecurityCredentialBackend(allowInteraction: allowInteraction)
